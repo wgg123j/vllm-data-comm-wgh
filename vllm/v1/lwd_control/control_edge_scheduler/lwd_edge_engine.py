@@ -25,9 +25,10 @@ from typing import Any
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
+from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_logger
 from vllm.utils.network_utils import make_zmq_path
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client import (
     LwdCoordClient,
 )
@@ -615,6 +616,27 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #
     # ------------------------------------------------------------------ #
+    def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
+        # Reject unsupported parameters on the request-scoped input path,
+        # before the engine loop can probe a cloud or enqueue the request.
+        if request.pooling_params is not None:
+            raise VLLMValidationError(
+                "[LWD] prefill-only mode does not support pooling requests"
+            )
+        params = request.sampling_params
+        if params is not None:
+            unsupported = [
+                name
+                for name in ("logit_bias", "allowed_token_ids", "logprobs")
+                if getattr(params, name) is not None
+            ]
+            if unsupported:
+                raise VLLMValidationError(
+                    "[LWD] prefill-only mode does not support sampling "
+                    f"param(s) {', '.join(unsupported)}"
+                )
+        return super().preprocess_add_request(request)
+
     def add_request(self, request: Request, _request_wave: int = 0) -> None:
         lwd_logger.info(
             "[edge] request received req=%s tokens=%d (admit + announce)",
