@@ -623,10 +623,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         # Reject unsupported parameters on the request-scoped input path,
         # before the engine loop can probe a cloud or enqueue the request.
-        if request.pooling_params is not None:
-            raise LwdUnsupportedRequestError(
-                "[LWD] prefill-only mode does not support pooling requests"
-            )
         params = request.sampling_params
         if params is not None:
             unsupported = [
@@ -1061,7 +1057,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         """Announce the request to one cloud DP rank, packing the sampling
         fields from the shared table."""
         sampling_params = request.sampling_params
-        assert sampling_params is not None, "admission rejects pooling requests"
+        assert sampling_params is not None, "LWD generation requires sampling_params"
         values: dict[str, Any] = {
             f: getattr(sampling_params, f) for f in LWD_SAMPLING_DEFAULTS
         }

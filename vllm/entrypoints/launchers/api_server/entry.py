@@ -136,14 +136,6 @@ async def build_and_serve(
     app = build_app(args, supported_tasks, model_config)
     await init_app_state(engine_client, app.state, args, supported_tasks)
 
-    lwd = app.state.vllm_config.lwd_config
-    if lwd is not None and lwd.role == "edge":
-        from vllm.entrypoints.openai.lwd.request_logging import (
-            install_lwd_route_logging,
-        )
-
-        install_lwd_route_logging(app)
-
     logger.info("Starting vLLM server on %s", listen_address)
 
     return await serve_http(
