@@ -646,7 +646,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     ) -> None:
         if not isinstance(error, LwdUnsupportedRequestError):
             return super()._handle_request_validation_error(request, error)
-        lwd_logger.error("Request %s failed validation: %s", request.request_id, error)
+        lwd_logger.error(
+            "[Lwd][edge] request rejected req=%s: %s", request.request_id, error
+        )
         self._send_request_validation_error(request, error)
 
     def add_request(self, request: Request, _request_wave: int = 0) -> None:
