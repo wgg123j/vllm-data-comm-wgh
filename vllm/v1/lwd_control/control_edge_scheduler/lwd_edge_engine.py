@@ -119,6 +119,10 @@ _LWD_SEND_RETRY_STEPS = 5
 _LWD_SEND_RETRY_INTERVAL_S = 0.2
 
 
+class LwdUnsupportedRequestError(VLLMValidationError):
+    """The edge cannot honor a requested capability."""
+
+
 class LwdEdgeEngineCore(LwdBaseEngineCore):
     """Edge PO engine: control plane to every cloud DP rank, cloud limits
     check and native stepping."""
@@ -620,7 +624,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # Reject unsupported parameters on the request-scoped input path,
         # before the engine loop can probe a cloud or enqueue the request.
         if request.pooling_params is not None:
-            raise VLLMValidationError(
+            raise LwdUnsupportedRequestError(
                 "[LWD] prefill-only mode does not support pooling requests"
             )
         params = request.sampling_params
@@ -631,11 +635,19 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 if getattr(params, name) is not None
             ]
             if unsupported:
-                raise VLLMValidationError(
+                raise LwdUnsupportedRequestError(
                     "[LWD] prefill-only mode does not support sampling "
                     f"param(s) {', '.join(unsupported)}"
                 )
         return super().preprocess_add_request(request)
+
+    def _handle_request_validation_error(
+        self, request: EngineCoreRequest, error: VLLMValidationError
+    ) -> None:
+        if not isinstance(error, LwdUnsupportedRequestError):
+            return super()._handle_request_validation_error(request, error)
+        lwd_logger.error("Request %s failed validation: %s", request.request_id, error)
+        self._send_request_validation_error(request, error)
 
     def add_request(self, request: Request, _request_wave: int = 0) -> None:
         lwd_logger.info(
