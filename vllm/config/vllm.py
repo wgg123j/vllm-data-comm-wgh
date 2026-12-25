@@ -1512,13 +1512,12 @@ class VllmConfig:
             self.lwd_config = resolve_lwd_config(self.additional_config)
         if self.lwd_config is not None:
             log_lwd_config(lwd_logger, self.lwd_config)
-            if self.lwd_config.role == "cloud":
-                # Cloud-side structured output compiles grammars and therefore
-                # needs the tokenizer even though prompt rendering stays on edge.
-                self.model_config.skip_tokenizer_init = False
-                if self.model_config.multimodal_config is not None:
-                    self.model_config.multimodal_config.skip_mm_profiling = True
-                    self.model_config.multimodal_config.mm_encoder_remote = True
+            if (
+                self.lwd_config.role == "cloud"
+                and self.model_config.multimodal_config is not None
+            ):
+                self.model_config.multimodal_config.skip_mm_profiling = True
+                self.model_config.multimodal_config.mm_encoder_remote = True
         if self.model_config is not None and self.model_config.is_submodel_config:
             # with_hf_config() view: the parent config was already validated,
             # and this view's empty architecture list makes the model-dependent checks

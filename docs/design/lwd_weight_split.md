@@ -62,11 +62,22 @@ flowchart LR
 
 | 角色 | 规则 |
 | --- | --- |
-| cloud 最小集 | `config.json` + **tokenizer 全家桶** (`tokenizer.json`/`tokenizer_config.json`/`special_tokens_map.json`/`vocab.*`/`merges.*`) + `chat_template` 相关 |
-| cloud 不拷 | processor 文件 (`preprocessor_config.json` 等) — 云不建 processor (F1 D3) |
-| edge | `("*", "optional")` 全拷 — 边是对外服务前端, tokenizer/processor 都要 |
+| cloud 默认 | 模型配置、量化及旋转参数、数值权重和自动生成的 `lwd_cloud.json` |
+| cloud 不拷 | tokenizer、词表、合并规则、聊天模板、前端 processor 文件 |
+| edge | 保留分词和多模态处理文件 |
 
-**tokenizer 全家桶进云侧切片是 F3 的硬前提**: `StructuredOutputManager` 仅在带 tokenizer 时创建编译线程池, 云侧 grammar_init 依赖它. 本规则先落 (PR3), F3 (PR4) 才能跑通.
+在拥有完整模型的可信机器上分别切分。使用新的空目录，边云同时升级到本版本。
+
+```bash
+python scripts/lwd/split_lwd_checkpoint.py --src /models/full --dst /models/edge --role edge
+python scripts/lwd/split_lwd_checkpoint.py --src /models/full --dst /models/cloud --role cloud
+```
+
+只向云侧交付 cloud 目录，保留 `lwd_cloud.json`。启动时使用本地切片路径，不另传 `--tokenizer`。边侧处理文本并传递停止标记 ID，云侧仍需 Embedding 和 LM Head 数值权重执行 Decode。去除词表文件无法保证文本不可恢复，交付前还应检查自定义配置和附属文件。
+
+DeepSeek V4.1 Engram 需要数字 ID 压缩表。切分主机需安装配套 vLLM 和 Transformers 并能加载本地分词器。切分时生成数字表，云侧使用该表计算哈希，无需读取词条文本。
+
+云侧会向边侧通告结构化输出能力。若存在无词表的候选云，边侧在调度前拒绝需要编译语法的请求（包括 JSON Schema、正则等），普通文本生成不受此校验限制。若业务必须启用语法约束且允许交付词表，在所有云重新切分时显式加 `--metadata all`。该选项会复制全部可选元数据，包含词表。
 
 ## 6. 与部署拓扑的关系
 
@@ -75,7 +86,7 @@ flowchart LR
 ```text
 topology (gen_lwd_topology.py)          checkpoint 切片 (split_lwd_checkpoint.py)
   edge 实例  ──────────────────────────  edge_dir   (embed+lm_head+visual+tid2eid+hc_head)
-  cloud 实例 ──────────────────────────  cloud_dir  (layers+norm+mtp+lm_head+tokenizer+hc_head)
+  cloud 实例 ──────────────────────────  cloud_dir  (embed+layers+norm+mtp+lm_head+hc_head)
 ```
 
 两侧启动时 `--model <本方切片目录>`, 拓扑照常指向对端.

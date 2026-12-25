@@ -2253,6 +2253,14 @@ class EngineArgs:
             and "lwd_config" in self.additional_config
         ):
             lwd_config = resolve_lwd_config(self.additional_config)
+            # The cloud slice has no tokenizer. Decide before ModelConfig and
+            # the frontend renderer are constructed, also for V1 workers.
+            if (
+                lwd_config is not None
+                and lwd_config.role == "cloud"
+                and os.path.isfile(os.path.join(self.model, "lwd_cloud.json"))
+            ):
+                self.skip_tokenizer_init = True
         logging_config = self.create_logging_config()
         configure_logging_if_needed(logging_config)
 

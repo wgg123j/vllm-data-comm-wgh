@@ -822,6 +822,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # before the engine loop can probe a cloud or enqueue the request.
         params = request.sampling_params
         if params is not None:
+            if params.structured_outputs is not None:
+                # Routing happens later. All candidate clouds must support
+                # grammar compilation, including late joiners.
+                clouds = tuple(self._lwd_cloud_params.values())
+                if not clouds or any(not c.supports_structured_outputs for c in clouds):
+                    raise LwdUnsupportedRequestError(
+                        "[LWD] structured_outputs require a tokenizer on every cloud"
+                    )
             unsupported = [
                 name
                 for name in ("logit_bias", "allowed_token_ids", "logprobs")
@@ -969,6 +977,18 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 self.scheduler.lwd_edge_cancel_admission(request.request_id)
                 self._lwd_reject_after_enqueue(
                     request, f"cloud unavailable ({dp_idx} not adopted yet)"
+                )
+                return
+            # A tokenizer-free cloud can join during a prefix probe.
+            if (
+                request.use_structured_output
+                and not self._lwd_cloud_params[dp_idx].supports_structured_outputs
+            ):
+                self.scheduler.lwd_edge_cancel_admission(request.request_id)
+                self._lwd_reject_after_enqueue(
+                    request,
+                    "Cloud has no tokenizer for structured outputs",
+                    code="validation_error",
                 )
                 return
             self._lwd_notify_request(dp_idx, request)

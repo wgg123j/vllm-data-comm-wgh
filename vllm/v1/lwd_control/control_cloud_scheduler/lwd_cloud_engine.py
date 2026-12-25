@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
+from concurrent.futures import Future
 from typing import Any
 
 import msgspec
@@ -238,17 +239,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self.scheduler.lwd_refill_sender = self._lwd_send_refill
 
     def _lwd_assemble(self) -> None:
-        if self.vllm_config.model_config.skip_tokenizer_init:
-            # StructuredOutputManager builds its tokenizer and compile
-            # executor only with a tokenizer; without one the first
-            # constrained request would crash at grammar_init. Fail fast at
-            # startup instead (the cloud slice ships the tokenizer per F2
-            # metadata rules).
-            raise ValueError(
-                "[LWD] the cloud engine requires its tokenizer "
-                "(skip_tokenizer_init=True is not supported): grammar "
-                "compilation and the sampling bitmask happen on the cloud"
-            )
         self._lwd_init_prefix_cache()
         self._lwd_edges: set[LwdPeer] = set()
         self._lwd_seen_connections: set[LwdConnectionId] = set()
@@ -358,6 +348,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         sched_config = self.vllm_config.scheduler_config
         # Scheduling limits are checked by the edge.
         self._lwd_cloud_params = LwdCloudParamsNotify(
+            supports_structured_outputs=not (
+                self.vllm_config.model_config.skip_tokenizer_init
+            ),
             max_num_batched_tokens=sched_config.max_num_batched_tokens,
             max_num_seqs=sched_config.max_num_seqs,
             num_speculative_tokens=lwd_spec_factor(self.vllm_config) - 1,
@@ -1063,7 +1056,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             # EngineCore.preprocess_add_request, the native grammar-init hook;
             # without this explicit init the request would sit in
             # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR forever with no error.
-            self.structured_output_manager.grammar_init(request)
+            if self.vllm_config.model_config.skip_tokenizer_init:
+                # An older edge may ignore the capability. Use the native
+                # failed-grammar path so ADD and in-flight UP rows still drain.
+                structured = request.structured_output_request
+                assert structured is not None
+                failed: Future = Future()
+                failed.set_exception(ValueError("LWD cloud has no tokenizer"))
+                structured.grammar = failed
+            else:
+                self.structured_output_manager.grammar_init(request)
         self.input_queue.put_nowait((EngineCoreRequestType.ADD, (request, 0)))
         lwd_logger.info(
             "[LWD][cloud] request added req=%s tokens=%d nonce=%d",

@@ -251,6 +251,8 @@ class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[
     """Rows before a hit that the cloud re-feeds for bounded replay (MTP
     draft states). The edge predicts its embed start from it when it enqueues
     before READY, so both sides land on the same first row."""
+    # Older clouds required a tokenizer at startup.
+    supports_structured_outputs: bool = True
 
 
 class LwdPrefixReadyNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
