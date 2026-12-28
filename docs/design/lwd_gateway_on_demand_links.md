@@ -20,9 +20,9 @@
 4. 运行时仍需一个连接池来执行固定上限、需求合并、pin 和 LRU 驱逐；它不是新增的用户配置概念。首版边端固定最多持有 `32` 条 edge→cloud DP 连接，达到上限后先优雅 drain、再 release 最久未使用的连接，不为超过上限而偷偷扩容。每个云 DP 固定最多接受 `64` 条活动连接，超限拒绝新 session。
 5. 最大程度复用现有方案 B 的协议和生命周期：`CloudDescriptor`、PREPARE/STATUS/RELEASE、`LwdConnectionKey`、ZMQ 动态 allow/revoke、Host UCX per-connection open/wait/remove。按需模式由网关选中的 DP 返回**自身完整建链信息**，边直接访问该 DP 的协调 HTTP；不扫描、不经过 DP0、不获取全云 DP 清单，也不新建 Coordinator。
 6. 网关仍负责选云、prefix 和 usage；但**现有单流网关契约不足以完全消除容量满时的 TTFT 问题**，文档第 8 章列出网关必须/推荐具备的能力和限制。
-7. **实例名称自动生成**：动态扫描和按需模式都支持省略边/云 `name`。名称采用“角色 + 规范 IP + DP0 第一个物理 rank”，保持进程重启后的身份稳定；每个 DP 不单独命名，仍由实例级 `name + dp_idx` 唯一标识。自动派生要求本启动命令管理 DP0；DP0 位于远端时必须显式配置统一的实例名。
+7. **实例名称自动生成**：动态扫描和按需模式都支持省略边/云 `name`。本启动命令管理全部 DP（all-local，含 DP=1 和单机多 DP）时采用“角色 + 规范 IP + DP0 第一个物理 rank”；存在非本地 DP（跨机或同机拆分进程）时云侧采用“角色 + `data_parallel_master_ip` + `data_parallel_rpc_port`”。每个 DP 不单独命名，仍由实例级 `name + dp_idx` 唯一标识。显式 `name` 保留为覆盖项。
 8. **非扫描模式必须省略整个 `dp`**：根据原生 DP 启动元数据生成端点，云 DP 的 `ctrl/coord/data` 端口分别按 `30000/30100/16666 + 第一个物理 rank` 生成。`coord_port` 新增单条 CLI 覆盖项 `--lwd-coord-ports dp_idx:port,...`，供启动脚本和网关使用同一份显式 DP 端口规划；优先级为 `CLI > 默认推导`。扫描模式只自动命名，保留现有显式 `dp` 和端口规则。
-9. **复用原生 launcher 的 DP 元数据**：各 DP 从原生启动上下文识别 `dp_idx`、本地物理 rank、总 DP 数和 DP0 rendezvous 地址，独立生成本 DP 端点；LWD 不增加 DP 间名称协商、bootstrap 或 launcher 信息交换代码。原生上下文不向远端进程提供 DP0 第一个物理 rank，因此 **DP0 不在本地且省略 `name` 时启动 fail-fast**；这种跨机部署须显式配置同一个实例名，不能用本地 DP 的 rank 伪造云身份。
+9. **复用原生 launcher 的 DP 元数据**：各 DP 从原生启动上下文识别 `dp_idx`、本地物理 rank、总 DP 数、DP0 rendezvous 地址和共享的 `data_parallel_rpc_port`，独立生成本 DP 端点；LWD 不增加 DP 间名称协商、bootstrap 或 launcher 信息交换代码。存在非本地 DP 时使用共享的 `data_parallel_master_ip + data_parallel_rpc_port` 自动命名，不需要远端 DP0 的第一个物理 rank；不能用本地其他 DP 的 rank 伪造云身份。
 10. **所有 LWD 云场景统一拆分 HTTP 监听**：动态成员接口监听 `dp.addr:coord_port`，probe/activate 监听 `listen_host:coord_port`；两类服务使用相同数值端口、不同 app/socket，不再混用目的网络。
 
 核心原则：
@@ -55,7 +55,7 @@
 | 动态边必须配置 `discovery` | `vllm/config/lwd/topology.py:800-830` | 按需模式没有扫描 | `dynamic_membership=true` 时，有 `discovery` 走扫描预建，无 `discovery` 走按需建链；无 `discovery` 时要求 `gateway.enabled=true`，不再新增配置块 |
 | 动态拓扑强制配置 `name` 和 `dp`，`local_instance()` 也有相同断言 | `vllm/config/lwd/topology.py:666-674,791-799` | 两种动态模式都要求手写名称，按需模式还要求手写完整 DP 清单 | `name` 在两种动态模式下都可省略；扫描模式必须显式配置 `dp`，非扫描模式必须省略 `dp`。配置解析与运行期实例解析分离，在原生 DP 元数据可用后生成 resolved local instance |
 | 动态拓扑通过 DP 是否配置 `ctrl/data/coord` 端口推断边/云角色 | `vllm/config/lwd/topology.py:805-838` | 完全无 `dp` 时没有端口可供推断 | 本地角色以 `LwdConfig.role` 为准；拓扑文件只做角色无关校验，`LwdConfig.from_topology()` 增加角色校验。无 `dp` 不再靠端口猜角色 |
-| Host 动态拓扑禁止 `dp[].ranks`，云控制 HTTP 又早于 Worker 初始化 | `vllm/config/lwd/topology.py`、`control_cloud_scheduler/lwd_cloud_control.py` | 无法从 YAML 或已初始化 Worker 取得第一个物理 rank；但生成端口必须先于 socket bind | 消费原生 DP 启动元数据，在 LWD 层增加 DP 级身份识别：读取本地 DP→物理设备映射、总 DP 数和 DP0 地址，在 `_bind_control_sockets` 前完成本地 DP 和端口解析；DP0 rank 仅在本机管理 DP0 时可用于自动命名，否则要求显式 name。不修改 launcher、不增加 DP 间交换协议 |
+| Host 动态拓扑禁止 `dp[].ranks`，云控制 HTTP 又早于 Worker 初始化 | `vllm/config/lwd/topology.py`、`control_cloud_scheduler/lwd_cloud_control.py` | 无法从 YAML 或已初始化 Worker 取得第一个物理 rank；但生成端口必须先于 socket bind | 消费原生 DP 启动元数据，在 LWD 层增加 DP 级身份识别：读取本地 DP→物理设备映射、总 DP 数和 DP0 地址，在 `_bind_control_sockets` 前完成本地 DP 和端口解析；all-local 时 DP0 rank 可用于自动命名，non-all-local 时改用共享的 `data_parallel_master_ip + data_parallel_rpc_port`。不修改 launcher、不增加 DP 间交换协议 |
 | 原生 CLI 没有 LWD 每-DP 协调端口参数 | `vllm/entrypoints/common/cli_args.py:284-295`、`vllm/engine/arg_utils.py:1267-1271`、`vllm/v1/engine/utils.py:1391-1395` | `--port` 是业务 API 端口；`--data-parallel-rpc-port` 是原生 DP 握手固定端口；均不能转义成 LWD `coord_port` | 非扫描云新增单条 `--lwd-coord-ports dp_idx:port,...`，在 supervisor 拆分前校验原始命令的完整本地 DP 集合，各 DP 再按 `ParallelConfig` 读取自身覆盖值；不修改原生 launcher |
 | 动态模式下网关返回的 `(cloud_id, engine_index)` 必须已在本地 `_targets` 中 | `lwd_gateway_activation.py:179-229` | 按需模式第一条链接尚未建立，会被判 “unconfigured Cloud/DP” | 按需模式由 `(cloud_name, dp_idx)` + `cloud_membership` 触发连接池；链接就绪后再登记 target 并做严格校验 |
 | 请求入口 gate 在调用网关前要求存在 adopted 云 | `lwd_edge_engine.py:810`、`lwd_edge_engine.py:1290` | 零链接的边第一个请求到不了网关 | 按需模式入口 gate 放行到网关；网关激活后的准入 gate 严格校验目标 DP 链接 |
@@ -305,16 +305,22 @@ LWD_CLOUD_MAX_CONNECTIONS = 64
 一条边云连接：(edge_name, cloud_name, dp_idx)
 ```
 
-省略 YAML `name` 时，统一生成：
+省略 YAML `name` 时，按实例是否 all-local 选择种子：
 
 ```text
+# all-local：本启动命令管理全部 DP（含 DP=1 和单机多 DP）
 edge_name  = edge-<canonical-ip>-r<dp0-first-physical-rank>
 cloud_name = cloud-<dp0-canonical-ip>-r<dp0-first-physical-rank>
+
+# 存在非本地 DP：跨机，或同机拆分进程的 external/hybrid DP
+cloud_name = cloud-<data_parallel_master_ip>-p<data_parallel_rpc_port>
 ```
 
-例如 DP0 地址为 `10.30.0.23`、第一个物理 rank 为 `0` 时，云名是 `cloud-10.30.0.23-r0`。IPv4 使用标准点分格式；IPv6 先压缩为规范形式，再把 `:` 替换为 `_`，从而继续满足现有名称正则 `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`，不使用带 zone id 的地址。
+例如 all-local 场景 DP0 地址为 `10.30.0.23`、第一个物理 rank 为 `0` 时，云名是 `cloud-10.30.0.23-r0`；跨机 DP 的共享 master IP 为 `10.30.0.20`、`data_parallel_rpc_port` 为 `29550` 时，云名是 `cloud-10.30.0.20-p29550`。IPv4 使用标准点分格式；IPv6 先压缩为规范形式，再把 `:` 替换为 `_`，从而继续满足现有名称正则 `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`，不使用带 zone id 的地址。
 
-“第一个物理 rank”指该 DP 内**原生 rank 顺序第一个 Worker 实际绑定的物理设备编号**，不是 `dp_idx`、`data_parallel_rank`、进程 PID 或 Host 模式已经省略的全局 HCCL rank。云名只使用 DP0 的值；其余 DP 即使第一个物理 rank 不同，也共享这个实例级云名。两种动态模式都只在当前进程能取得 DP0 第一个物理 rank 时自动派生名称：本启动命令管理 DP0 时直接读取其本地设备映射；DP0 在远端时原生上下文只有 DP0 rendezvous 地址，没有这个 rank，必须显式配置统一 `name`，否则启动 fail-fast。LWD 不新增 launcher 交换逻辑，也不使用本地其他 DP 的 rank 冒充 DP0。
+“all-local”指当前进程/启动命令管理该实例的全部 DP；判定使用实际本地 DP 集合与实例总 DP 数（等价于 `data_parallel_size_local == data_parallel_size`），不能用“本机是否有 DP0”判断。跨机实例的 DP0 所在节点也有本地 DP0，但所有节点都必须统一走 `-p<rpc_port>` 分支。单机拆成多个 external/hybrid 进程时每个进程只管理部分 DP，也属于 non-all-local。
+
+“第一个物理 rank”指该 DP 内**原生 rank 顺序第一个 Worker 实际绑定的物理设备编号**，不是 `dp_idx`、`data_parallel_rank`、进程 PID 或 Host 模式已经省略的全局 HCCL rank。云名只使用 DP0 的值；其余 DP 即使第一个物理 rank 不同，也共享这个实例级云名。all-local 场景直接读取本地设备映射；非 all-local 场景使用所有节点共享的 `data_parallel_master_ip + data_parallel_rpc_port`，不要求远端进程取得 DP0 的第一个物理 rank。跨机实例的两个节点如果 `master_ip + rpc_port` 相同，rank 0 的 TCP handshake listener 会冲突，因此该组合在有效部署中天然唯一。LWD 不新增 launcher 交换逻辑，也不使用本地其他 DP 的 rank 冒充 DP0。
 
 实例名称使用的 IP 与协调 HTTP 地址分开处理：
 
@@ -327,7 +333,7 @@ cloud_name = cloud-<dp0-canonical-ip>-r<dp0-first-physical-rank>
 
 **默认不使用 IP+PID**。PID 能保证一次启动内区分进程，但重启会改变 `cloud_name/edge_name`，进而破坏网关上游映射、按云名的 prefix 亲和、监控关联和旧 session fencing。IP+第一个物理 rank 在同一机器、同一设备分配下重启保持稳定，同时又能区分同 IP 上占用不同首个物理设备的实例。
 
-已有显式 `name` 保留为兼容覆盖项；本启动命令管理 DP0 的新部署不需要填写，DP0 位于远端的进程必须显式配置同一个实例名。自动方案依赖“一台机器上一个实例的 DP0 首个物理设备不被另一个同角色实例复用”这一部署约束。网关按 `(cloud_name, dp_idx)` 检查活动上游唯一性：同一云名下不同 DP 使用不同协调入口是正常情况，但同一 `(cloud_name, dp_idx)` 对应两个不同活动协调入口时必须隔离并告警；同一入口重启后的新 `boot_id` 按 fencing 处理。扫描边发现同名全云 descriptor 冲突时也必须隔离，按需边则校验同一 `(cloud_name, dp_idx)` 的 boot/端点代际，不能静默合并。云侧发现同一 `edge_name` 对应不同活动边来源时同样拒绝新 session，避免连接 key 被另一边复用；同名同来源的重启仍按 boot fencing 处理。设备共享或 IP 漂移等无法满足该约束的环境需要显式名称覆盖或部署期重新分配。
+已有显式 `name` 保留为兼容覆盖项；all-local 部署不需要填写，跨机或同机拆分进程的云实例也可由共享 DP master 端点自动命名。all-local 自动方案依赖“一台机器上一个实例的 DP0 首个物理设备不被另一个同角色实例复用”这一部署约束。网关按 `(cloud_name, dp_idx)` 检查活动上游唯一性：同一云名下不同 DP 使用不同协调入口是正常情况，但同一 `(cloud_name, dp_idx)` 对应两个不同活动协调入口时必须隔离并告警；同一入口重启后的新 `boot_id` 按 fencing 处理。扫描边发现同名全云 descriptor 冲突时也必须隔离，按需边则校验同一 `(cloud_name, dp_idx)` 的 boot/端点代际，不能静默合并。云侧发现同一 `edge_name` 对应不同活动边来源时同样拒绝新 session，避免连接 key 被另一边复用；同名同来源的重启仍按 boot fencing 处理。设备共享或 IP 漂移等无法满足该约束的环境需要显式名称覆盖或部署期重新分配。
 
 ### 5.2 非扫描模式的 DP、端口生成与 CLI 覆盖
 
@@ -335,7 +341,7 @@ cloud_name = cloud-<dp0-canonical-ip>-r<dp0-first-physical-rank>
 
 | 配置项 | 扫描预建（原始显式 `dp`） | 网关按需（原始省略 `dp`） |
 | --- | --- | --- |
-| `name` | 本地 DP0 可省略并自动派生；远端 DP0 须显式配置 | 本地 DP0 可省略并自动派生；远端 DP0 须显式配置 |
+| `name` | 可省略；all-local/跨机均按对应分支自动派生 | 可省略；all-local/跨机均按对应分支自动派生 |
 | `dp` | 仍按现有规则完整配置 | 必须整个省略，不接受 DP 级 YAML 覆盖 |
 | 云 DP 端口 | 仍要求显式配置 | ctrl/data 按物理 rank 生成；coord 支持 CLI 覆盖推导值 |
 | `coord_port` CLI | 不使用，继续走现有 YAML | 单条配置 `--lwd-coord-ports dp_idx:port,...` |
@@ -392,11 +398,11 @@ data_port_i = 16666 + r_i
 
 1. 从本地原生元数据取得 `dp_idx`、第一个物理 rank、Worker 数和 `data_parallel_size`；`dp_addr` 取本节点 `VLLM_HOST_IP`，未设置时复用 `get_ip()`。
 2. 按 5.2 推导本 DP 的三类端口，并用本启动命令中该全局 `dp_idx` 的 CLI coord 覆盖项替换推导值；成员 HTTP 与 direct probe/activate 都使用 `dp_addr:coord_port`，只校验和绑定本机 endpoint。
-3. 本启动命令管理 DP0 时，可用 DP0 地址和首个物理 rank 自动派生 `cloud_name`；DP0 在远端时，原生上下文不提供该 rank，须由部署为所有节点显式配置同一个 `name`。不增加名称协商、DP0 HTTP 或 launcher 改动。
+3. 本启动命令管理全部 DP（all-local）时，用 DP0 地址和首个物理 rank 自动派生 `cloud_name`；存在非本地 DP 时，用所有节点共享的 `data_parallel_master_ip + data_parallel_rpc_port` 自动派生。不增加名称协商、DP0 HTTP 或 launcher 改动。
 4. 本 DP 生成自己的 `boot_id` 和 scoped `descriptor_revision`；`config_revision/capability_digest` 使用云共享原始配置与能力的规范化输入，不能把其他 DP 的动态地址作为本 DP 启动的前置条件。
 5. 本 DP 自身 EngineCore READY 后，才允许 health 通过并在 startup 中返回自己的 `cloud_membership`、接受边 PREPARE。全过程没有 DP0 HTTP 调用、bootstrap 接口、全量 descriptor 或跨 DP ready 屏障。
 
-这也意味着跨机云不再需要为了建链而交换全量端点。需要跨 DP 一致的是实例级 `cloud_name`、云总 `cloud_dp_size` 以及共享配置/能力版本；后两者来自原生启动参数和共享原始配置，名称则按上述“本地 DP0 自动派生、远端 DP0 显式覆盖”的规则保证。LWD 启动时校验所需元数据完整且类型合法，缺失时 fail-fast。
+这也意味着跨机云不再需要为了建链而交换全量端点。需要跨 DP 一致的是实例级 `cloud_name`、云总 `cloud_dp_size` 以及共享配置/能力版本；后两者来自原生启动参数和共享原始配置，名称则按上述 all-local 用 DP0 物理 rank、non-all-local 用共享 DP master 端点的规则保证。LWD 启动时校验所需元数据完整且类型合法，缺失时 fail-fast。
 
 单机 8 卡、DP2/TP4 的启动示例（YAML 不配置 `dp`）：
 
@@ -707,7 +713,7 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 | **同一边到达竞争：ensure_link 后连接被驱逐** | 两个请求选同一连接，一个触发驱逐，另一个刚拿到 READY 被拆 | `ensure_link` 返回时登记短时 pin/reservation；驱逐候选排除 pinned；准入失败释放 pin；TOCTOU 复查连接状态 |
 | **内存/Worker 资源** | 每条 DP 连接持有 Host UCX buffer、ZMQ、Worker MQ/stager；频繁重建可能造成内存碎片/句柄泄漏 | 固定上限是明确的资源预算；驱逐/重建长稳必须真机检查 `_ALLOCATED_MB`、token、ZMQ identity、MQ/stager 回收；不要把上限只按云数估算 |
 | **自动名称冲突或重启后身份漂移** | 同 IP、同首个物理 rank 的两个活动实例会得到同名，边/网关可能合并错误云；使用 PID 则每次重启都改名，网关映射和 prefix 亲和失效 | 默认用 IP+物理 rank，不用 PID；网关隔离同一 `(cloud_name, dp_idx)` 下指向不同活动协调入口的上游，边校验同 key 的 boot/端点代际；禁止设备复用造成身份歧义；IP 变化按新实例处理并清理旧上游，需要稳定身份时使用兼容显式 name |
-| **非扫描各 DP 本地生成云名不一致** | 每个 DP 若使用自己的 IP/rank，会把同一云拆成多个 `cloud_name`，网关元组和连接 key 错乱 | 云名只使用 DP0 地址/首个物理 rank；本地管理 DP0 时自动派生，远端管理时显式配置统一 name。缺少 DP0 rank 且省略 name 时 fail-fast，不进行 DP0 HTTP 自举 |
+| **非扫描各 DP 本地生成云名不一致** | 每个 DP 若使用自己的 IP/rank，会把同一云拆成多个 `cloud_name`，网关元组和连接 key 错乱 | 云名只使用 DP0 地址/首个物理 rank（all-local）或共享的 `data_parallel_master_ip + data_parallel_rpc_port`（non-all-local）；不进行 DP0 HTTP 自举 |
 | **物理 rank 元数据缺失或本地映射错误** | 无法生成稳定 name/端口；若等 Worker 初始化再取又会晚于 HTTP bind | LWD 直接读取原生本地 DP→设备映射和 DP0 rendezvous 地址；只做 DP 级识别与校验，缺失、乱序、重复或不一致立即启动失败，不增加 launcher 交换逻辑 |
 | **自动端口越界、交叉冲突或已被占用** | `30000+r` 与 `30100+r` 区间可能跨 DP 相撞；若进程静默换端口，membership 和实际监听不一致 | 本地校验三类端口范围及实际 bind endpoint 唯一（包括 ctrl wildcard 冲突），随后实际 bind；冲突 fail-fast 并提示显式端口覆盖，禁止运行时自动改端口 |
 | **CLI/网关 coord 映射错位或漂移** | 多机时把本地列表位置当全局 dp_idx、漏配本机 DP，或网关登记端口与云最终监听不一致，会选错/连错 DP | CLI 使用显式 `dp_idx:port` 并校验恰好覆盖本地全局 DP 集合；重复/缺漏/越界 fail-fast；网关按选中 DP 核对 membership 地址端口，不一致即隔离；由同一部署产物生成两侧配置 |
@@ -759,7 +765,7 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 | `vllm/config/lwd/topology.py` | 动态 `name` 可省略；扫描要求完整显式 DP，非扫描必须省略 DP；`LwdConfig.from_topology()` 按角色归一化内部 `membership_mode`，扫描云开启 gateway 仍保持扫描；resolved 解析显式保留该标记，`on_demand_membership` 只读取归一化结果；标记不接受 YAML 输入且从 digest 排除；无 DP 时不再靠端口推断角色；动态边无 `discovery` 时要求 `gateway.enabled=true` 且拒绝 DP 覆盖；`LwdDP` 不再提供 `coord_url`，direct probe/activate 固定访问 `dp.addr:coord_port`；动态成员遇到 wildcard `listen_host` fail-fast，同 IP 允许合并监听 |
 | `vllm/config/lwd/entry.py` | 拆分原始配置解析和运行期 local instance 绑定；以 `LwdConfig.role` 做角色及 CLI 参数适用范围校验；保存 CLI coord 覆盖映射但不把它变成 YAML 字段；resolved name/dp 就位后再生成 coordination 身份，移除 `local_instance()` 对 name/dp 的提前断言；`local_dp(dp_rank)` 按全局 dp_idx 查找 scoped 本地 DP，非本地 DP 明确报错 |
 | `vllm/config/vllm.py` | 在 `ParallelConfig` 和原生启动元数据可用后接入身份解析；保证 Engine/Worker 获取 resolved snapshot，而不是空 DP 的原始配置 |
-| `vllm/v1/lwd_control/lwd_dynamic_membership/lwd_identity.py`（新） | 统一规范 IP、实例名、第一个物理 rank、本地 DP/端口及 `CLI coord > 推导` 覆盖优先级；非扫描不读取 YAML DP 回退；`dp.addr` 使用各节点 `VLLM_HOST_IP` 并同时作为成员 HTTP 与 direct probe/activate 的访问地址（`dp.addr:coord_port`）；本地管理 DP0 时自动派生一致云名，远端 DP0 且省略 name 时 fail-fast；EngineCore/SPMD 已确定本地 DP rank 时只解析当前全局 DP，避免对 supervisor 已切分设备再次按完整 DP 集合切分；启动握手重新解析配置时优先保留 resolved `cloud_dp_size`，不采用已重置的原生 DP=1，也不 clamp 全局 dp_idx；不增加 launcher 交换，生成本地 resolved snapshot 和 digest 输入 |
+| `vllm/v1/lwd_control/lwd_dynamic_membership/lwd_identity.py`（新） | 统一规范 IP、实例名、第一个物理 rank、本地 DP/端口及 `CLI coord > 推导` 覆盖优先级；非扫描不读取 YAML DP 回退；`dp.addr` 使用各节点 `VLLM_HOST_IP` 并同时作为成员 HTTP 与 direct probe/activate 的访问地址（`dp.addr:coord_port`）；all-local 时用 DP0 物理 rank 自动派生云名，non-all-local 时用 `data_parallel_master_ip + data_parallel_rpc_port` 自动派生；EngineCore/SPMD 已确定本地 DP rank 时只解析当前全局 DP，避免对 supervisor 已切分设备再次按完整 DP 集合切分；启动握手重新解析配置时优先保留 resolved `cloud_dp_size`，不采用已重置的原生 DP=1，也不 clamp 全局 dp_idx；不增加 launcher 交换，生成本地 resolved snapshot 和 digest 输入 |
 | `vllm/v1/lwd_control/lwd_dynamic_membership/lwd_connection_pool.py`（新） | 按 `(cloud_name, dp_idx)` 的需求合并、固定 32 槽、LRU 驱逐、pin/reservation、FIFO 容量等待和统一 15 秒绝对 deadline；同 key descriptor 变化时将已建旧 incarnation drain/release 后重建，旧 session 已被云撤销的 RELEASE 错误仅在该路径忽略；调用单 DP lifecycle，文件内定义 32/15/5 秒固定常量，不提供 YAML 配置 |
 | `vllm/v1/lwd_control/lwd_dynamic_membership/lwd_on_demand.py`（新） | 从 gateway 外层选中元组和 8 个 membership 字段构造 scoped descriptor；复用真实 `LwdEdgeConnectionDriver/LwdEdgeRuntimeConnector` 执行 PREPARE→connect→READY 和 drain/release；失败重试复用 session，远端 DOWN 丢失时完成本地视图释放 |
 | `vllm/v1/lwd_control/lwd_dynamic_membership/lwd_protocol.py` | `LwdCloudDescriptor` 增加可选 `cloud_dp_size`；缺省保持扫描全量连续 DP 校验，显式携带时支持按需单元素稀疏 DP；`LwdDPEndpoint` 携带 `dp_idx/addr/ctrl_port/data_port` 和可选 `coord_port`（扫描/静态端点携带该 DP 自己的协调端口，按需 scoped descriptor 省略），顶层 `coord_addr` 固定为成员 DP addr；定义 8 字段 `cloud_membership`，由外层选中元组与派生规则构造 scoped descriptor；PREPARE/STATUS/RELEASE 字段不变 |
@@ -800,12 +806,12 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 
 - 模式选择：边端 `dynamic_membership=true` + discovery + 显式 DP 走扫描，无 discovery + 无 DP + gateway 走按需；云端显式 DP 走扫描、省略 DP 走按需，扫描云开启 gateway 仍返回全云 DP 并等待全云 ready；非扫描边携带 DP 覆盖、无 discovery 且无 gateway 均启动拒绝；resolved DP 生成后按需模式保持不变；不新增 YAML 配置字段，仅非扫描云 coord 增加 CLI 覆盖项；无 `dp` 时角色只由 `LwdConfig.role` 决定。
 - 自动名称：同一 IP/第一个物理 rank 跨重启生成同一名称；边/云前缀区分角色；同实例所有 DP 复用实例名并由 `dp_idx` 区分；显式 name 覆盖；IPv4/IPv6 规范化、名称长度、wildcard/zone 地址拒绝；同一 `(cloud_name, dp_idx)` 对应不同活动协调入口的冲突被隔离。
-- IP 与 rank 来源：扫描模式保留显式 `dp.addr`；按需边云名称和 DP addr 统一使用 `VLLM_HOST_IP > get_ip()`，`source_ip` 不参与名称或 DP 地址生成且仍保留为 prefix HTTP 源地址；验证第一个物理 rank 来自原生 DP Worker 顺序而非 PID/dp_idx；本机 DP0 自动命名与显式 name 覆盖，远端 DP0 且省略 name 时因缺首个物理 rank fail-fast；测试 mock 断言不调用 launcher 新增接口或 DP0 名称服务。
+- IP 与 rank 来源：扫描模式保留显式 `dp.addr`；按需边云名称和 DP addr 统一使用 `VLLM_HOST_IP > get_ip()`，`source_ip` 不参与名称或 DP 地址生成且仍保留为 prefix HTTP 源地址；验证第一个物理 rank 来自原生 DP Worker 顺序而非 PID/dp_idx；all-local 使用 DP0 物理 rank 自动命名，non-all-local 使用 `data_parallel_master_ip + data_parallel_rpc_port` 自动命名；显式 name 覆盖；测试 mock 断言不调用 launcher 新增接口或 DP0 名称服务。
 - 双网段地址：probe/activate URL 固定为 `http://dp.addr:coord_port`，与成员 HTTP 入口相同；membership 只传 `dp_addr/coord_port`，构造的成员 descriptor 满足 `coord_addr == 对应 dp.addr`；动态成员遇到 wildcard `listen_host` fail-fast；`source_ip` 只作边侧本地源地址；`data_parallel_master_ip` 不被当成全量 DP addr。
 - ready 语义：扫描模式仍在全部云 DP EngineCore 启动后由 DP0 self_ready；按需模式在本 DP 自己 EngineCore READY 后得到 local_ready，即可返回自身 membership 并接受 PREPARE，即使其他 DP 未 ready 且当前零边云链接；单个边 session READY 和边连接池 READY 分别由所选 DP 的成员协商与本地建链触发，不改变这两种启动状态。
 - 自动 DP/端口：验证 `30000/30100/16666 + r_i` 公式、probe/activate 目标使用最终 `coord_port`、端口范围；覆盖 `ctrl(100)==coord(0)` 交叉冲突、同地址重复端口和 bind 失败；边无 DP 时只生成本地 DP0 且不监听三类端口；扫描云仍使用 YAML 显式端口。
 - coord CLI：验证单条逗号分隔 `dp_idx:port` 列表解析、`CLI > 推导`、单机多 DP 和跨机非连续全局 dp_idx 映射；完全省略时全部按 rank 推导，一旦配置则在 supervisor 拆分前对缺本地 DP、含非本地/越界 DP、重复参数/dp_idx、空项、空白字符和非法端口 fail-fast；边/静态/扫描云误用 fail-fast；拆分后的每个子 DP 从同一映射只取自己的值并允许兄弟 DP 条目，无需 launcher 特判。
-- 本地 DP 自描述：单机和跨机都只从原生本地元数据生成自身 endpoint；不同 DP 共享外层 cloud_name 以及 membership 的 cloud_dp_size/config/capability，但 `dp_addr/ports/boot_id` 和派生的 `coord_addr/descriptor_revision` 各自独立，且每个 DP 构造的 descriptor 内 `coord_addr == dp_addr`；没有 DP0 HTTP、bootstrap 或全量 DP 清单；local_ready 前 gateway health/业务请求均 503，ready 后才返回可用 membership；远端 DP0 且省略 name 时 fail-fast。
+- 本地 DP 自描述：单机和跨机都只从原生本地元数据生成自身 endpoint；不同 DP 共享外层 cloud_name 以及 membership 的 cloud_dp_size/config/capability，但 `dp_addr/ports/boot_id` 和派生的 `coord_addr/descriptor_revision` 各自独立，且每个 DP 构造的 descriptor 内 `coord_addr == dp_addr`；没有 DP0 HTTP、bootstrap 或全量 DP 清单；local_ready 前 gateway health/业务请求均 503，ready 后才返回可用 membership；跨机省略 name 时由共享 DP master 端点自动生成一致名称。
 - resolved digest：自动 name/本地 dp/cloud_dp_size 进入规范化 resolved snapshot 和本地 digest；内部 `membership_mode` 在角色入口归一化、resolved 解析时保留且不进入 digest；共享 config/capability 从原始公共配置计算并跨 DP 一致，按需云只排除本机 `coordination.listen_host`，验证两个节点使用不同监听地址仍保持相同共享版本且各自只解析本地 endpoint；scoped descriptor revision 允许跨 DP 不同；扫描模式只补省略的名称，原有显式 DP 配置和端口校验保持兼容。
 - 固定常量：边端连接上限为 32、请求等待为 15 秒、drain 为 5 秒，每个云 DP 活动 session 上限为 64；连接池构造函数可在测试中注入更小上限和短超时，生产路径始终使用代码常量。验证第 65 个新 session 返回 503 `CAPACITY_EXCEEDED`，幂等 PREPARE 不增加计数，DRAINING 占名额，DOWN 后可以复用槽位。
 - 控制消息：8 个 `cloud_membership` 字段在 SSE content 中序列化/解析，headers 不包含 membership；外层 `cloud_id == instance_id`、`engine_index` 非负，缺失/非法字段拒绝，旧消息兼容；显式断言构造的 descriptor 使用外层 `cloud_name/dp_idx`、固定 `protocol_version=1` 且 `coord_addr == dp_addr`，`coord_port/dp_addr/ctrl_port/data_port` 同属选中 DP。
@@ -834,8 +840,8 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 8. 长稳：连续 100+ 次切换云/DP、驱逐重建、同云多 DP 并发，检查 UCX token/IO、ZMQ identity、MQ、stager、Host `_ALLOCATED_MB` 和内存无泄漏；记录首请求等待延迟、建链耗时、驱逐耗时、pool full 次数和 P99。
 9. 扫描模式自动名称：边云均省略 `name`、保留现有显式 `dp`，重启后名称不变，同实例多个 DP 的名称相同且 `dp_idx` 不同；同名冲突被网关/边隔离，原扫描全 DP 预建行为不变。
 10. 单机按需无 `name/dp`：从原生 DP 元数据启动边云，逐 DP 检查实际 `ctrl/coord/data` 监听符合公式；配置完整的本地 CLI coord 映射后只改变 coord 监听；检查成员 HTTP 与 prefix/gateway HTTP 分别绑定 `dp.addr` 和 `listen_host` 的同一数值端口；网关选择其中一个 DP 后仍只建立该 DP 链接。另以显式 DP 的扫描云开启 gateway，确认 DP0 仍提供全云 discovery/descriptor、收齐全云 DP ready 后可扫描预建。
-11. 跨机按需无 `dp`：至少两台机器、多个 DP，所有节点显式配置统一 `name`，各自配置本机 `VLLM_HOST_IP` 和 `coordination.listen_host`。验证各 DP 独立 ready 后返回不同 `dp_addr/coord_port/ctrl_port/data_port/boot_id`，但外层 `cloud_id` 与 membership 的 `cloud_dp_size/config_revision/capability_digest` 一致，特别确认不同 `listen_host` 不改变共享版本；边构造 descriptor 时派生各自 `coord_addr=dp_addr`；选择 DP j 时边只访问 DP j，不发生 DP0 HTTP 调用，也不需要等待其他 DP ready。另验证远端 DP0 且省略 name 时启动 fail-fast。
-12. 自动配置故障：分别注入本地物理 rank 缺失、远端 DP0 首个物理 rank 缺失、CLI 本地 DP 缺项/重复/非本地映射、选中 DP 的 `dp.addr` 非法、成员端口无法 bind、direct 云 DP 缺少 `coord_port`、非法 dp_idx、端口交叉冲突、端口占用及网关登记端口不一致，均应启动失败或隔离该 DP，不产生错误监听或错误选路；Host/ZMQ 故障另按第 6 项检查资源回收。
+11. 跨机按需无 `dp`：至少两台机器、多个 DP，所有节点可省略 `name`（按共享 `data_parallel_master_ip + data_parallel_rpc_port` 自动生成同一名称），各自配置本机 `VLLM_HOST_IP` 和 `coordination.listen_host`。验证各 DP 独立 ready 后返回不同 `dp_addr/coord_port/ctrl_port/data_port/boot_id`，但外层 `cloud_id` 与 membership 的 `cloud_dp_size/config_revision/capability_digest` 一致，特别确认不同 `listen_host` 不改变共享版本；边构造 descriptor 时派生各自 `coord_addr=dp_addr`；选择 DP j 时边只访问 DP j，不发生 DP0 HTTP 调用，也不需要等待其他 DP ready。另验证跨机省略 name 时各 DP 生成一致名称。
+12. 自动配置故障：分别注入本地物理 rank 缺失（all-local 自动名称依赖）、跨机共享 `data_parallel_master_ip`/`data_parallel_rpc_port` 缺失、CLI 本地 DP 缺项/重复/非本地映射、选中 DP 的 `dp.addr` 非法、成员端口无法 bind、direct 云 DP 缺少 `coord_port`、非法 dp_idx、端口交叉冲突、端口占用及网关登记端口不一致，均应启动失败或隔离该 DP，不产生错误监听或错误选路；Host/ZMQ 故障另按第 6 项检查资源回收。
 13. 零链接 DP ready：某云 DP 自己 EngineCore 启动后，在没有任何边连接、其他 DP 未 ready 时即可验证其 membership 可返回；网关第一次选中该 DP 后才出现它的边云 session 和 Host/ZMQ 链接，其余 DP 仍不建链。扫描模式另行验证仍需全部云 DP ready 后才发布全云 descriptor。
 14. HTTP 分监听与 direct 回归：云 `listen_host` 与 `dp.addr` 使用不同 IP 时，成员 HTTP 访问 `dp.addr:coord_port`、probe/activate 监听在 `listen_host:coord_port`；`listen_host` 与 `dp.addr` 同 IP 时合并监听，静态/动态 direct 的 probe/activate 与扫描/按需成员 HTTP 都访问对应 DP（扫描为 DP0，按需为选中 DP）的 `dp.addr:coord_port`，ZMQ/Host UCX 仍访问同一 DP 的 `dp.addr`；再覆盖动态成员 wildcard `listen_host` 启动失败、direct-only wildcard 监听，并验证 `source_ip` 只用于边侧本地源地址绑定。
 15. 跨机 CLI coord 覆盖：两台机器分别管理全局 DP0/1 和 DP2/3，各自启动脚本只传本机全局 DP 的 `--lwd-coord-ports`；逐 DP 验证最终监听和 membership 使用显式值，另一台机器的同数值端口不冲突，网关按 `(cloud_name, dp_idx)` 核对并访问正确入口。再让其中一个网关登记值故意不一致，验证只隔离该 DP，不影响其他 DP。
@@ -853,10 +859,10 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 6. **引入独立 Coordinator/全局缓存**：不符合最小化改动要求，也会把选云事实从网关拿走；不采用。
 7. **网关两阶段选择/约束选路**：比单流多一次轻量网关调用，但能从根本上避免“先让云保存请求、再发现边没容量”的浪费和 TTFT 不可控；作为生产网关的必要/推荐能力，单流作为兼容退路。
 8. **把上限做成 YAML 配置**：部署人员目前没有可靠依据选择它，配置错误还可能造成内存超限或过度驱逐；首版固定为代码常量，待真机数据证明需要按部署区分时再评估是否开放。
-9. **IP+PID 生成实例名**：实现最简单、当次启动唯一，但重启改名会破坏网关身份、prefix 亲和和观测；本地管理 DP0 时采用 IP+DP0 第一个物理 rank，远端 DP0 使用显式统一名称，并把设备复用/IP 漂移列为部署约束。
+9. **IP+PID 生成实例名**：实现最简单、当次启动唯一，但重启改名会破坏网关身份、prefix 亲和和观测；all-local 时采用 IP+DP0 第一个物理 rank，non-all-local 时采用共享 `data_parallel_master_ip + data_parallel_rpc_port`，并把设备复用/IP 漂移列为部署约束。
 10. **每 DP 独立 name**：会让 descriptor、网关 `(cloud_id, engine_index)`、`LwdConnectionKey` 和路由身份全部改形；现有实例级 `name + dp_idx` 已足够，保持协议不变。
 11. **由 DP0 聚合全量 DP 再返回给边**：与非扫描模式的职责不符。每个 DP 本来就能生成自己的地址和推导端口，聚合会额外引入 DP0 可用性依赖、全量 ready 屏障、bootstrap 接口和跨机快照一致性工作；网关已选中具体 DP 时，由该 DP 直接返回自身 scoped descriptor 更简单。
-12. **由原生 launcher 下发全量 DP 清单或 DP0 物理 rank**：也能让所有跨机进程自动命名，但要求 launcher 额外汇集身份元数据，超出了单 DP 建链的需要；当前只读取本地 DP 元数据、总 DP 数和 DP0 地址，远端 DP0 通过显式统一 name 解决。
+12. **由原生 launcher 下发全量 DP 清单或 DP0 物理 rank**：也能让所有跨机进程自动命名，但要求 launcher 额外汇集身份元数据，超出了单 DP 建链的需要；当前只读取本地 DP 元数据、总 DP 数和 DP0 地址，non-all-local 使用共享的 `data_parallel_master_ip + data_parallel_rpc_port`。
 13. **按 dp_idx 顺序分配端口**：端口更紧凑，但不能直接对应物理设备，实例重排后监听容易变化；按用户指定的物理 rank 生成，可预测且便于防火墙规划，代价是需要处理区间交叉冲突。
 14. **coord 复用 ctrl/data 端口**：需要让 HTTP 与 ZMQ/UCX 共用 listener 或做协议多路复用，改动大且双网段 bind 语义不同；保留独立 coord_port。复用另一个现有 HTTP 服务可作为未来端口整合方案，但不属于本次最小改动。
 15. **无 dp 时用 data_parallel_master_ip 生成所有地址**：该地址只代表 DP0 原生 rendezvous，多机时会生成错误 descriptor，双网段时也不能代表 probe/activate 的监听地址；各 DP addr 使用本节点 VLLM_HOST_IP，成员 HTTP 与 probe/activate 按 5.5 分流。
@@ -868,5 +874,5 @@ VLLM_HOST_IP=10.30.0.21 vllm serve "$MODEL" \
 - 主要新增代码是 `lwd_connection_pool.py`（按 DP 的需求/LRU/pin/固定槽位/统一 deadline）、`lwd_on_demand.py`（单 DP 生命周期）、`lwd_identity.py`（云名/本地 DP/端口派生）和启动消息 `cloud_membership`。模式选择不新增 YAML 配置块，只为非扫描云 coord 增加单条 CLI 覆盖项；配置解析分为原始拓扑/CLI 与运行期 resolved snapshot 两阶段。
 - 单机和跨机无 DP 都不增加 bootstrap 接口或 DP0 HTTP 依赖。每个 DP 只解析和发布自身 scoped descriptor；原生元数据提供本地设备映射、总 DP 数和 DP0 地址，自动命名仅在本地管理 DP0 时可用，其他进程显式使用统一 name，不修改 launcher，也不要求汇集全量 DP 端点。
 - 协议层改动集中在 `lwd_protocol.py` 的可选 `cloud_dp_size`/稀疏单 DP 描述、`lwd_http.py` 的每 DP 公开会话路由、`lwd_sessions.py` 的本地单 DP 校验，以及边侧 driver/runtime 的按链接缓存和按 `dp_idx` 查端点。PREPARE/STATUS/RELEASE 的 HTTP 路径和字段复用现有协议；扫描模式通过既有回归保持兼容。
-- 主要风险点：网关容量满时选新云导致的 TTFT/驱逐抖动（需要第 8.2 节网关能力，边端只能有界等待/失败）；自动名称冲突与远端 DP0 物理 rank 不可得；自动端口交叉冲突；CLI 全局 dp_idx 映射错位及云/网关端口配置漂移；scoped descriptor 的全局 DP 数和 revision 语义；ensure_link 与准入之间的 pin 竞态；建链失败和驱逐时 Host/D2H 资源安全回收；每 DP 本地 session/fencing 的正确性；单 DP 重连与云侧 DRAINING 的竞态；首请求等待 + 建链 + 云 30 秒 admission 的预算。
+- 主要风险点：网关容量满时选新云导致的 TTFT/驱逐抖动（需要第 8.2 节网关能力，边端只能有界等待/失败）；自动名称冲突与跨机名称对共享 DP master 端点的依赖；自动端口交叉冲突；CLI 全局 dp_idx 映射错位及云/网关端口配置漂移；scoped descriptor 的全局 DP 数和 revision 语义；ensure_link 与准入之间的 pin 竞态；建链失败和驱逐时 Host/D2H 资源安全回收；每 DP 本地 session/fencing 的正确性；单 DP 重连与云侧 DRAINING 的竞态；首请求等待 + 建链 + 云 30 秒 admission 的预算。
 - 后续验收顺序：先完成网关约束/两阶段选择接口对接，再在真实 NPU/UCX 环境执行第 12.2 节的单 DP、双网段、故障注入、驱逐重建和长稳验证；真实结果通过前不将轻量测试等同于生产验收。
