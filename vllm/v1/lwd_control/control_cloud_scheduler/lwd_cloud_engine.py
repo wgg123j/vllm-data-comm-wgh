@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
@@ -266,17 +267,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self.scheduler.lwd_refill_sender = self._lwd_send_refill
 
     def _lwd_assemble(self) -> None:
-        if self.vllm_config.model_config.skip_tokenizer_init:
-            # StructuredOutputManager builds its tokenizer and compile
-            # executor only with a tokenizer; without one the first
-            # constrained request would crash at grammar_init. Fail fast at
-            # startup instead (the cloud slice ships the tokenizer per F2
-            # metadata rules).
-            raise ValueError(
-                "[LWD] the cloud engine requires its tokenizer "
-                "(skip_tokenizer_init=True is not supported): grammar "
-                "compilation and the sampling bitmask happen on the cloud"
-            )
+        if (
+            self.vllm_config.model_config.skip_tokenizer_init
+            and self.lwd_config.topology.feature_ctrl.mixed_structured_output
+        ):
+            raise ValueError("[LWD] mixed structured outputs require a cloud tokenizer")
         self._lwd_init_prefix_cache()
         self._lwd_edges: set[LwdPeer] = set()
         self._lwd_seen_connections: set[LwdConnectionId] = set()
@@ -1788,7 +1783,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 # EngineCore.preprocess_add_request, the native grammar-init hook;
                 # without this explicit init the request would sit in
                 # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR forever with no error.
-                self.structured_output_manager.grammar_init(request)
+                if self.vllm_config.model_config.skip_tokenizer_init:
+                    # Drain in-flight rows from an older edge via grammar failure.
+                    structured = request.structured_output_request
+                    assert structured is not None
+                    failed: Future = Future()
+                    failed.set_exception(ValueError("LWD cloud has no tokenizer"))
+                    structured.grammar = failed
+                else:
+                    self.structured_output_manager.grammar_init(request)
         except Exception as exc:
             if not use_mixed:
                 raise

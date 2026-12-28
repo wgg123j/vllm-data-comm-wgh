@@ -12,7 +12,7 @@ states 和有符号重放编码恢复云选中的 token。普通请求仍传 raw
 传合法 token 集合内的序号。生产链路不传 token id，UP/DOWN 数据面消息类型不变。
 
 实现覆盖 `lwd_cluster`、`edge_share`、静态/动态成员、有/无网关以及 runner V1/V2。
-默认关闭；关闭时沿用原生模型、tokenizer、词表和 structured outputs 流程。
+默认关闭。关闭时 LWD 边侧拒绝结构化输出请求，普通生成保持可用。
 
 ## 2. 离线产物与部署位置
 
@@ -93,8 +93,7 @@ mixed planner。
 必须开启 mixed 以生成云可执行的 handle。显式后端是否匹配由请求入口校验，不扩展握手
 字段。profile 是否一致由该连接的 CloudParams 校验，因为只有 mixed 请求需要该约束。
 
-两端都关闭功能时，新增字段不进入业务路径，普通 structured outputs 仍通过原有 JSON envelope
-传输，并由云的原生 tokenizer 和后端处理。
+两端都关闭功能时，边侧在调度前拒绝结构化输出请求，不向云发送 grammar。
 
 ## 4. DP 后端选择与锁
 

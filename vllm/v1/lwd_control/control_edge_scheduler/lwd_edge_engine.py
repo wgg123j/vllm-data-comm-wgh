@@ -1394,11 +1394,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     "[LWD] prefill-only mode does not support sampling "
                     f"param(s) {', '.join(unsupported)}"
                 )
-        if (
-            params is not None
-            and params.structured_outputs is not None
-            and self.lwd_config.topology.feature_ctrl.mixed_structured_output
-        ):
+        if params is not None and params.structured_outputs is not None:
+            if not self.lwd_config.topology.feature_ctrl.mixed_structured_output:
+                raise LwdUnsupportedRequestError(
+                    "[LWD] structured_outputs require "
+                    "feature_ctrl.mixed_structured_output=true on edge and cloud"
+                )
             if self.mm_receiver_cache is not None and request.mm_features:
                 request.mm_features = self.mm_receiver_cache.get_and_update_features(
                     request.mm_features

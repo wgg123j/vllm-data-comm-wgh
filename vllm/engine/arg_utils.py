@@ -2260,6 +2260,20 @@ class EngineArgs:
             and "lwd_config" in self.additional_config
         ):
             lwd_config = resolve_lwd_config(self.additional_config)
+            if (
+                lwd_config is not None
+                and lwd_config.role == "cloud"
+                and os.path.isfile(os.path.join(self.model, "lwd_cloud.json"))
+            ):
+                # Mixed deployments load a separate tokenizer, never the edge vocab.
+                if lwd_config.topology.feature_ctrl.mixed_structured_output:
+                    if not self.tokenizer or self.skip_tokenizer_init:
+                        raise ValueError(
+                            "[LWD] mixed cloud splits require --tokenizer pointing "
+                            "to the mixed deployment without --skip-tokenizer-init"
+                        )
+                else:
+                    self.skip_tokenizer_init = True
         coord_ports = None
         if getattr(self, "lwd_coord_ports", None) is not None:
             from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_identity import (

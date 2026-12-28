@@ -35,6 +35,7 @@ chunk-by-chunk while an n-gram at position ``p`` needs the token ids at
 """
 
 import ctypes
+import json
 import mmap
 import os
 import sys
@@ -445,14 +446,29 @@ class NgramHashState(nn.Module):
         self._kv_cache_ref: weakref.ReferenceType[torch.Tensor] | None = None
 
         model_config = vllm_config.model_config
-        from transformers import AutoTokenizer
+        if (
+            vllm_config.lwd_config is not None
+            and vllm_config.lwd_config.role == "cloud"
+            and os.path.isfile(os.path.join(model_config.model, "lwd_cloud.json"))
+        ):
+            with open(
+                os.path.join(model_config.model, "lwd_cloud.json"), encoding="utf-8"
+            ) as f:
+                token_map = json.load(f)["engram_ids"]
+            vocab_size = len(set(token_map))
+            if len(token_map) <= layout.pad_token_id or set(token_map) != set(
+                range(vocab_size)
+            ):
+                raise ValueError("Invalid LWD Engram token map")
+        else:
+            from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_config.tokenizer,
-            trust_remote_code=model_config.trust_remote_code,
-            revision=model_config.revision,
-        )
-        token_map, vocab_size = build_compressed_token_map(tokenizer)
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_config.tokenizer,
+                trust_remote_code=model_config.trust_remote_code,
+                revision=model_config.revision,
+            )
+            token_map, vocab_size = build_compressed_token_map(tokenizer)
         if vocab_size != layout.compressed_vocab_size:
             raise ValueError(
                 f"Compressed vocab size mismatch: built {vocab_size} from the "

@@ -144,7 +144,7 @@ EDGE_METADATA_FILES = {
     "preprocessor_config.json",
     "chat_template.json",
 }
-CLOUD_METADATA_FILES = EDGE_METADATA_FILES - {"preprocessor_config.json"}
+CLOUD_METADATA_FILES = {"config.json", "lwd_cloud.json"}
 
 
 def _payload(name: str) -> bytes:
@@ -552,6 +552,49 @@ def test_end_to_end_cloud_split(tmp_path: Path) -> None:
     entries = {entry.name for entry in dst.iterdir()}
     shards = {path.name for path in _output_shards(dst)}
     assert entries == shards | CLOUD_METADATA_FILES | {"optional"}
+
+
+def test_cloud_vocabulary_stays_on_edge(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    _write_checkpoint(src)
+    _write_standard_metadata(src)
+    files = [
+        "vocab.json",
+        "vocab.txt",
+        "merges.txt",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "added_tokens.json",
+        "optional/tokenizer.json",
+        "optional/byte_permutation.json",
+        "optional/mixed_tokenizer.json",
+    ]
+    for name in files:
+        (src / name).write_text("example", encoding="utf-8")
+    cloud, edge = tmp_path / "cloud", tmp_path / "edge"
+    assert _split(src, cloud, "cloud") == 0
+    assert _split(src, edge, "edge") == 0
+    for name in files + ["tokenizer.json", "tokenizer_config.json"]:
+        assert not (cloud / name).exists()
+        assert (edge / name).read_bytes() == (src / name).read_bytes()
+    assert json.loads((cloud / "lwd_cloud.json").read_text()) == {
+        "skip_tokenizer_init": True
+    }
+    assert (cloud / "optional/rotation_meta.json").exists()
+    assert not (edge / "lwd_cloud.json").exists()
+
+
+def test_cloud_refuses_stale_metadata(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "cloud"
+    src.mkdir()
+    _write_checkpoint(src)
+    _write_standard_metadata(src)
+    assert _split(src, dst, "cloud", "--metadata", "all") == 0
+    assert (dst / "tokenizer.json").exists()
+    assert not (dst / "lwd_cloud.json").exists()
+    assert _split(src, dst, "cloud") == 2
+    assert (dst / "tokenizer.json").exists()
 
 
 def test_split_is_deterministic(tmp_path: Path) -> None:

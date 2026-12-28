@@ -123,12 +123,8 @@ SKIP_FILE_PREFIX = (".git", "__pycache__", INDEX_NAME)
 # Non-weight entries per role (fnmatch patterns):
 #   * edge is the serving front-end: copy every file, plus the ``optional``
 #     directory (QuaRot) which the "*" rule deliberately does not cover;
-#   * cloud is a pure decoding engine: only the config (the model graph
-#     needs it), the tokenizer family (hard prerequisite for the structured
-#     output migration, F3 -- grammar compilation lives on the cloud side
-#     and needs the vocab files) and checkpoint companions. Multi-modal
-#     processor files are deliberately NOT shipped to the cloud: the cloud
-#     never sees raw multi-modal inputs.
+#   * cloud keeps graph/quantization metadata. In auto mode the tokenizer
+#     stays on the edge. Mixed tokenizer assets are deployed separately.
 # Directories are copied only when a rule other than "*" names them, so
 # "optional" is listed explicitly for both roles.
 METADATA_RULES: dict[str, tuple[str, ...]] = {
@@ -137,15 +133,6 @@ METADATA_RULES: dict[str, tuple[str, ...]] = {
         "config.json",
         "configuration.json",
         "*quant*description*.json",
-        "chat_template*",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "vocab.json",
-        "merges.txt",
-        "vocab.*",
-        "tokenizer.model",
         "rot.safetensors",
         "optional",
     ),
@@ -472,8 +459,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("auto", "all"),
         default="auto",
         help=(
-            "non-weight entries: auto=per-role rules; "
-            "all=copy everything (cloud with unpatched vllm)"
+            "auto keeps tokenizer files on the edge only; "
+            "all copies the original tokenizer too"
         ),
     )
     parser.add_argument(
@@ -944,7 +931,7 @@ def _metadata_candidates(
     files = list(companions)
     dirs: list[str] = []
     for name in sorted(os.listdir(src)):
-        if name in weight_files or name in files:
+        if name in weight_files or name in files or name == "lwd_cloud.json":
             continue
         if (
             name.endswith(".safetensors")
@@ -982,13 +969,73 @@ def plan_metadata(
     return wanted, skipped
 
 
-def copy_metadata(src: str, dst: str, names: list[str]) -> list[str]:
+def cloud_metadata(src: str) -> dict:
+    """Precompute Engram's numeric IDs where the tokenizer is available."""
+    result: dict[str, object] = {"skip_tokenizer_init": True}
+    path = os.path.join(src, "config.json")
+    if not os.path.isfile(path):
+        return result
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    text = config.get("text_config") or config
+    if not text.get("engram_layer_ids"):
+        return result
+    try:
+        from transformers import AutoTokenizer
+
+        from vllm.models.deepseek_v41.common.engram import build_compressed_token_map
+
+        tokenizer = AutoTokenizer.from_pretrained(src, local_files_only=True)
+        ids, size = build_compressed_token_map(tokenizer)
+    except (ImportError, OSError, ValueError) as exc:
+        raise SourceError(
+            "Engram splitting requires local tokenizer files, transformers "
+            "and the matching vLLM installation on the splitting host"
+        ) from exc
+    if size != text["engram_compressed_vocab_size"]:
+        raise SourceError("Engram compressed vocabulary size mismatch")
+    result["engram_ids"] = ids
+    return result
+
+
+def _ignore_tokenizer_files(directory: str, names: list[str]) -> set[str]:
+    # A QuaRot optional/ directory may itself contain tokenizer sidecars.
+    return {
+        name
+        for name in names
+        if name.lower().startswith(
+            (
+                "byte_permutation",
+                "mixed_tokenizer",
+                "tokenizer",
+                "vocab",
+                "merges",
+                "special_tokens",
+                "added_tokens",
+                "chat_template",
+                "sentencepiece",
+                "spiece",
+                "tokenization_",
+            )
+        )
+        or name.lower().endswith((".tiktoken", ".model", ".vocab"))
+    }
+
+
+def copy_metadata(
+    src: str, dst: str, names: list[str], *, minimal_cloud: bool = False
+) -> list[str]:
     """Copy non-weight entries; directories are copied recursively."""
     copied: list[str] = []
     for name in names:
         source = os.path.join(src, name)
         if os.path.isdir(source):
-            shutil.copytree(source, os.path.join(dst, name), dirs_exist_ok=True)
+            shutil.copytree(
+                source,
+                os.path.join(dst, name),
+                dirs_exist_ok=True,
+                ignore=_ignore_tokenizer_files if minimal_cloud else None,
+            )
             copied.append(name + "/")
         else:
             shutil.copy2(source, os.path.join(dst, name))
@@ -1196,10 +1243,11 @@ def _run(argv: list[str] | None = None) -> int:
         print(f"    {name}")
     if meta_skipped:
         print(f"[meta] skipping {len(meta_skipped)}: {', '.join(meta_skipped)}")
-    if args.metadata == "auto" and args.role == "cloud":
+    minimal_cloud = args.metadata == "auto" and args.role == "cloud"
+    if minimal_cloud:
         print(
-            "[meta] cloud minimal set assumes the LWD vllm patches; "
-            "for an unpatched vllm use --metadata all"
+            "[meta] cloud omits tokenizer; constraints require mixed mode; "
+            "--metadata all includes vocabulary files"
         )
 
     if args.dry_run:
@@ -1213,6 +1261,9 @@ def _run(argv: list[str] | None = None) -> int:
         raise SourceError("--dst must differ from --src")
     if os.path.commonpath([dst, src]) == src:
         raise SourceError("--dst must not be inside --src")
+    if args.role == "cloud" and os.path.isdir(dst) and os.listdir(dst):
+        raise SourceError("use an empty cloud --dst to avoid stale tokenizer files")
+    manifest = cloud_metadata(src) if minimal_cloud else None
     os.makedirs(dst, exist_ok=True)
 
     # Disk space preflight: payload + headers + metadata + fixed slack.
@@ -1224,7 +1275,10 @@ def _run(argv: list[str] | None = None) -> int:
         )
 
     print(f"[copy] metadata -> {dst}")
-    copied = copy_metadata(src, dst, meta_files)
+    copied = copy_metadata(src, dst, meta_files, minimal_cloud=minimal_cloud)
+    if manifest is not None:
+        with open(os.path.join(dst, "lwd_cloud.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
     print(f"[copy] {len(copied)} metadata entries copied: {', '.join(copied)}")
 
     progress = Progress(payload_bytes, enabled=not args.no_progress)

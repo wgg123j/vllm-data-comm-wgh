@@ -18,6 +18,22 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineC
 @pytest.mark.parametrize(
     ("sampling", "message"),
     [
+        (
+            SamplingParams(
+                structured_outputs=StructuredOutputsParams(json_object=True)
+            ),
+            "mixed_structured_output",
+        ),
+        (
+            SamplingParams(structured_outputs=StructuredOutputsParams(regex="a+")),
+            "mixed_structured_output",
+        ),
+        (
+            SamplingParams(
+                structured_outputs=StructuredOutputsParams(json={"type": "integer"})
+            ),
+            "mixed_structured_output",
+        ),
         (SamplingParams(logprobs=0), "logprobs"),
         (SamplingParams(logit_bias={1: 1.0}), "logit_bias"),
         (SamplingParams(allowed_token_ids=[1]), "allowed_token_ids"),
@@ -27,6 +43,11 @@ def test_rejected_edge_request_does_not_block_next_request(
     sampling, message, monkeypatch
 ):
     engine = object.__new__(LwdEdgeEngineCore)
+    engine.lwd_config = SimpleNamespace(
+        topology=SimpleNamespace(
+            feature_ctrl=SimpleNamespace(mixed_structured_output=False)
+        )
+    )
     preprocess = Mock()
     monkeypatch.setattr(LwdBaseEngineCore, "preprocess_add_request", preprocess)
     rejected = Mock(spec=EngineCoreRequest, sampling_params=sampling)
