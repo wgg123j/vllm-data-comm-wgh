@@ -2041,15 +2041,40 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             len(request_ids),
         )
         if request_ids:
-            requests = [
-                self.scheduler.requests[rid]
-                for rid in request_ids
-                if rid in self.scheduler.requests
-            ]
+            # finish_requests only removes the requests -- without an
+            # explicit error output the frontend never learns and the
+            # client hangs until it disconnects. Send each victim a
+            # client-visible ERROR through the same channel the admission
+            # gate uses for rejections, capturing the client index before
+            # the abort scrubs the scheduler state.
+            clients = {
+                request.request_id: request.client_index
+                for request_id in request_ids
+                if (request := self.scheduler.requests.get(request_id)) is not None
+            }
             self.abort_requests(request_ids)
-            for request in requests:
-                self._send_abort_outputs_to_client(
-                    [request.request_id], request.client_index
+            for request_id, client_index in clients.items():
+                self._send_finish_outputs_to_client(
+                    [request_id],
+                    client_index,
+                    FinishReason.ERROR,
+                    RequestError(
+                        code="transfer_failed",
+                        message=(
+                            "LWD data-plane transfer failed on "
+                            f"{failure.connection}: request aborted"
+                        ),
+                        retryable=True,
+                    ),
+                )
+                # error level: the delivery itself must be observable -- a
+                # missing curl response with this line present means the
+                # frontend dropped it; without this line, containment
+                # never reached the delivery.
+                lwd_logger.error(
+                    "[edge] transfer failure delivered req=%s client=%d",
+                    request_id,
+                    client_index,
                 )
         # Empty outputs: the batch produced nothing, but the engine keeps
         # stepping. Matches the step_with_batch_queue return contract.

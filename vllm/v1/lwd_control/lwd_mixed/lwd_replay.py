@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from vllm import envs
+from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
@@ -68,11 +69,17 @@ class LwdMixedReplay:
         lwd_config = vllm_config.lwd_config
         if lwd_config is None:
             raise ValueError("mixed replay requires LWD config")
-        asset_dir = lwd_config.topology.feature_ctrl.mixed_asset_dir
-        if not asset_dir:
-            raise ValueError("mixed replay requires feature_ctrl.mixed_asset_dir")
+        model_config = vllm_config.model_config
+        assets = resolve_lwd_mixed_assets(
+            model_config.model,
+            model_config.tokenizer or model_config.model,
+            role=lwd_config.role,
+            enabled=lwd_config.topology.feature_ctrl.mixed_structured_output,
+        )
+        if assets is None:
+            raise ValueError("mixed structured outputs are disabled on this edge")
         self.vllm_config = vllm_config
-        self._deployment_directory = Path(asset_dir) / "tokenizer"
+        self._deployment_directory = assets.deployment
         self._tokenizer: TokenizerLike | None = None
         self._backends: dict[str, StructuredOutputBackend] = {}
         # The deployment manifest is verified again while loading the tokenizer.

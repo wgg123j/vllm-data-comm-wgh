@@ -17,12 +17,7 @@ from .lwd_edge_driver import (
 from .lwd_edge_driver import (
     LwdEdgeConnectionDriver as LwdEdgeDriver,
 )
-from .lwd_protocol import (
-    LwdCloudDescriptor,
-    LwdConnectionKey,
-    LwdPrepareRequest,
-    LwdRemoteReleaseError,
-)
+from .lwd_protocol import LwdCloudDescriptor, LwdConnectionKey, LwdPrepareRequest
 from .lwd_sessions import LwdEdgeMembership, LwdEdgeView
 
 
@@ -65,14 +60,14 @@ class LwdOnDemandEdgeLifecycle:
         self._membership.begin_release(view)
         try:
             self._driver.release(view, drain_timeout_s=drain_timeout_s)
-        except LwdRemoteReleaseError:
+        finally:
             self._complete_release(key, view)
-            raise
-        self._complete_release(key, view)
 
     def _complete_release(self, key: LwdConnectionKey, view: LwdEdgeView) -> None:
-        self._membership.complete_release(view)
-        self._views.pop(key, None)
+        try:
+            self._membership.complete_release(view)
+        finally:
+            self._views.pop(key, None)
 
 
 def lwd_create_on_demand_pool(

@@ -278,6 +278,12 @@ def _is_transient_hs_exc(exc: BaseException) -> bool:
 
 _STATE_SNAPSHOT_S = 10.0
 _EXPECTS_STUCK_S = 5.0
+# No data on a pending recv for this long on a still-ready link = the link
+# is silently dead (a network break without RST raises no ep error, so
+# nothing else would ever break the channel): fail the pending ops and
+# reconnect. Deliberately far above _EXPECTS_STUCK_S (alarm only) so a
+# merely-slow peer is not falsely killed.
+_EXPECTS_DEAD_S = 60.0
 
 # default TL if the config does not pin one
 _DEFAULT_TL = "rc_verbs"
@@ -487,6 +493,7 @@ class LwdUcxChannel:
         self._linkq: queue.Queue[_Link] = queue.Queue()
         self._ready = threading.Event()
         self._broken_event = threading.Event()
+        self._stop_ev = threading.Event()
         self._stopped = False
         self._broken = False
         self._ep_err: int | None = None
@@ -715,6 +722,7 @@ class LwdUcxChannel:
 
     def close(self, timeout: float = 2.0) -> None:
         self._stopped = True
+        self._stop_ev.set()
         if self._listener is not None:
             self._listener.unregister(self._token, self)
         self._ready.set()
@@ -725,25 +733,13 @@ class LwdUcxChannel:
             with contextlib.suppress(Exception):
                 _sock.c_close(self._srv_fd)
             self._srv_fd = None
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-        for th in (self._sup_thread, self._acc_thread):
-            if th is not None:
-                th.join(timeout=timeout)
-        threads = (self._thread, self._sup_thread, self._acc_thread)
-        if any(th is not None and th.is_alive() for th in threads):
-            raise TimeoutError(
-                f"ucx channel {self._name} threads still running during close"
-            )
-        while True:
-            try:
-                link = self._linkq.get_nowait()
-            except queue.Empty:
-                break
-            link.close()
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        # Fail every pending op BEFORE waiting on the channel threads: a
+        # thread stuck in a network-bound syscall (supervisor reconnect,
+        # publish_target on the blocking target TCP) used to abort close()
+        # at the joins below BEFORE this cleanup ran, so in-flight requests
+        # waited on futures that never completed and _log_state kept
+        # reporting "recv expects stuck". LwdUcxOp._finish is idempotent,
+        # so a concurrent settle on the IO thread is safe.
         err = RuntimeError("channel closed")
         while True:
             try:
@@ -763,6 +759,31 @@ class LwdUcxChannel:
         self._expects.clear()
         self._early.clear()
         self._early_count = 0
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+        for th in (self._sup_thread, self._acc_thread):
+            if th is not None:
+                th.join(timeout=timeout)
+        threads = (self._thread, self._sup_thread, self._acc_thread)
+        if any(th is not None and th.is_alive() for th in threads):
+            # Everything pending is already failed, so this is a loud
+            # diagnostics-only exit. The UCT link stays open on purpose:
+            # the stuck IO thread may still be inside link.progress(), and
+            # closing UCT under it would crash. It unwinds once the
+            # network-bound syscall returns; a second close() then tears
+            # the link down.
+            raise TimeoutError(
+                f"ucx channel {self._name} threads still running during close"
+            )
+        while True:
+            try:
+                link = self._linkq.get_nowait()
+            except queue.Empty:
+                break
+            link.close()
+        if self._link is not None:
+            self._link.close()
+            self._link = None
 
     def __enter__(self) -> LwdUcxChannel:
         return self
@@ -808,7 +829,8 @@ class LwdUcxChannel:
                         backoff,
                         hint,
                     )
-                time.sleep(backoff)
+                if self._stop_ev.wait(backoff):
+                    break
                 backoff = min(backoff * 2, 5.0)
                 continue
             except Exception as exc:  # noqa: BLE001
@@ -820,13 +842,23 @@ class LwdUcxChannel:
                         exc,
                         backoff,
                     )
-                time.sleep(backoff)
+                if self._stop_ev.wait(backoff):
+                    break
                 backoff = min(backoff * 2, 5.0)
                 continue
             tries = 0
             backoff = 0.2
+            if self._stopped:
+                # close() began while this attempt was in flight: discard
+                # the link here instead of racing it into _linkq.
+                link.close()
+                break
             self._linkq.put(link)
-            link.adopted.wait(timeout=10.0)
+            adopt_deadline = time.monotonic() + 10.0
+            while not self._stop_ev.is_set():
+                remaining = adopt_deadline - time.monotonic()
+                if remaining <= 0 or link.adopted.wait(timeout=min(0.2, remaining)):
+                    break
 
     def _accept_loop(self, port: int) -> None:
         while not self._stopped:
@@ -844,7 +876,8 @@ class LwdUcxChannel:
                     port,
                     exc,
                 )
-                time.sleep(0.2)
+                if self._stop_ev.wait(0.2):
+                    break
                 continue
             try:
                 self._linkq.put(self._build_from_fd(fd))
@@ -1112,7 +1145,14 @@ class LwdUcxChannel:
             with contextlib.suppress(queue.Empty):
                 link = self._linkq.get_nowait()
                 if link is not None:
-                    self._adopt_link(link)
+                    if self._stopped:
+                        # A supervisor completing a reconnect during close()
+                        # races its link past that close's _linkq drain;
+                        # a link built after the stop must be closed,
+                        # never adopted.
+                        link.close()
+                    else:
+                        self._adopt_link(link)
             task = None
             if self._ready.is_set() or self._broken or self._stopped:
                 with contextlib.suppress(queue.Empty):
@@ -1168,10 +1208,62 @@ class LwdUcxChannel:
             and self._expects_t0
             and now - self._expects_t0 > _EXPECTS_STUCK_S
         ):
+            stuck_s = now - self._expects_t0
+            if stuck_s > _EXPECTS_DEAD_S and not self._broken:
+                if self._role == "connect":
+                    # A posted recv with no data for this long on a link that
+                    # still claims ready is a silently dead link: a network
+                    # break without RST never raises an ep error, so nothing
+                    # else would ever break this channel and the pending ops
+                    # would hang forever (the recv expects stuck spam below,
+                    # with the request wedged). Fail them -- their requests
+                    # error out -- and set the broken event so the supervisor
+                    # starts reconnecting; the channel recovers with the
+                    # network.
+                    lwd_logger.error(
+                        "[ucx-chan] %s no data on pending recv for %.1fs: "
+                        "declaring link dead, failing %d tag(s), reconnecting",
+                        self._name,
+                        stuck_s,
+                        len(self._expects),
+                    )
+                    self._fail_all_pending(
+                        RuntimeError(
+                            f"ucx channel {self._name}: recv pending "
+                            f"{stuck_s:.0f}s without data (link declared dead)"
+                        )
+                    )
+                    self._broken_event.set()
+                    return
+                # Serve role: this channel never reconnects on its own --
+                # marking it broken would wedge the pair forever (the fresh
+                # peer has no reason to reconnect, as observed after a
+                # connect-side rebuild: every later cloud submit then
+                # failed instantly with no path back). Fail the pending
+                # ops so their requests error out, but keep the link
+                # ready: a genuinely dead wire surfaces through the peer's
+                # next send ep-erroring, which drives the normal reconnect
+                # + re-adopt recovery; a merely-lost step costs one
+                # request, not the connection.
+                lwd_logger.error(
+                    "[ucx-chan] %s no data on pending recv for %.1fs: "
+                    "failing %d tag(s), link kept (serve)",
+                    self._name,
+                    stuck_s,
+                    len(self._expects),
+                )
+                self._fail_all_pending(
+                    RuntimeError(
+                        f"ucx channel {self._name}: recv pending "
+                        f"{stuck_s:.0f}s without data (link declared dead)"
+                    ),
+                    keep_link=True,
+                )
+                return
             lwd_logger.error(
                 "[ucx-chan] %s recv expects stuck %.1fs: tags=%d min_tag=%d early=%d",
                 self._name,
-                now - self._expects_t0,
+                stuck_s,
                 len(self._expects),
                 min(self._expects),
                 self._early_count,
@@ -1837,8 +1929,17 @@ class LwdUcxChannel:
     # ------------------------------------------------------------------ #
     # Broken-link cleanup                                                #
     # ------------------------------------------------------------------ #
-    def _fail_all_pending(self, error: BaseException) -> None:
-        self._broken = True
+    def _fail_all_pending(
+        self, error: BaseException, *, keep_link: bool = False
+    ) -> None:
+        """Fail every in-flight op and clear the bookkeeping. ``keep_link``
+        keeps the channel usable: the link is not marked broken, the
+        supervisor is not woken and on_broken does not fire -- for the
+        serve role, whose channels never reconnect on their own, so
+        breaking here would wedge the pair until the peer happens to
+        reconnect."""
+        if not keep_link:
+            self._broken = True
         self._epoch += 1
         self._recv_tombstones.clear()
         self._recv_retired.clear()
@@ -1859,19 +1960,20 @@ class LwdUcxChannel:
         self._slot_last.clear()
         self._slot_acked.clear()
         self._slot_wait_logged.clear()
-        self._broken_event.set()
-        lwd_logger.error(
-            "[ucx-chan] %s broken (%s): %r",
-            self._name,
-            "auto-reconnecting" if self._role == "connect" else "waiting for peer",
-            error,
-        )
-        cb = self._broken_cb
-        if cb is not None:
-            try:
-                cb(error)
-            except Exception:  # noqa: BLE001
-                lwd_logger.exception("[ucx-chan] %s on_broken cb error", self._name)
+        if not keep_link:
+            self._broken_event.set()
+            lwd_logger.error(
+                "[ucx-chan] %s broken (%s): %r",
+                self._name,
+                "auto-reconnecting" if self._role == "connect" else "waiting for peer",
+                error,
+            )
+            cb = self._broken_cb
+            if cb is not None:
+                try:
+                    cb(error)
+                except Exception:  # noqa: BLE001
+                    lwd_logger.exception("[ucx-chan] %s on_broken cb error", self._name)
 
 
 def _check_tag(tag: int) -> None:

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from vllm import envs
+from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import unwrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
@@ -64,14 +65,20 @@ class LwdCloudMixedGrammar:
         from mixed_tokenizer.codec import digest_json
         from mixed_tokenizer.deployment import verify_deployment
 
-        deployment = Path(vllm_config.model_config.tokenizer)
         lwd_config = vllm_config.lwd_config
         if lwd_config is None:
             raise ValueError("a mixed structured output cloud requires LWD config")
-        manifest = verify_deployment(deployment)
-        envelope = json.loads(
-            (deployment / "grammar_profile.json").read_text(encoding="utf-8")
+        model_config = vllm_config.model_config
+        assets = resolve_lwd_mixed_assets(
+            model_config.model,
+            model_config.tokenizer or model_config.model,
+            role=lwd_config.role,
+            enabled=lwd_config.topology.feature_ctrl.mixed_structured_output,
         )
+        if assets is None:
+            raise ValueError("mixed structured outputs are disabled on this cloud")
+        manifest = verify_deployment(assets.deployment)
+        envelope = json.loads(assets.grammar_profile.read_text(encoding="utf-8"))
         payload = envelope["payload"]
         if envelope["sha256"] != digest_json(payload):
             raise ValueError("mixed grammar profile digest mismatch")

@@ -124,6 +124,7 @@ def test_scan_direct_descriptor_advertises_dp_addr_and_coord_port(
 
     raw = local_payload("cloud")
     raw["coordination"]["listen_host"] = "172.20.0.10"
+    raw["dp"][1]["coord_port"] = 18001
     config = LwdConfig.from_topology(
         "node.yaml", "cloud", 0, LwdTopology.from_dict(raw)
     )
@@ -135,15 +136,15 @@ def test_scan_direct_descriptor_advertises_dp_addr_and_coord_port(
         )
     )
 
-    # The descriptor carries no per-DP probe URL: the edge derives member
-    # HTTP and direct probe/activate from addr:coord_port, and listen_host
-    # stays a cloud-local bind address.
+    # Each DP advertises its own coord_port so the edge can register a probe
+    # target per DP; listen_host stays a cloud-local bind address.
     assert cloud.descriptor.coord_addr == "10.30.0.23"
     assert cloud.descriptor.coord_port == 18000
     assert [endpoint.addr for endpoint in cloud.descriptor.dp] == [
         "10.30.0.23",
         "10.30.0.24",
     ]
+    assert [endpoint.coord_port for endpoint in cloud.descriptor.dp] == [18000, 18001]
     assert "coord_url" not in cloud.descriptor.dp[0].to_dict()
 
 

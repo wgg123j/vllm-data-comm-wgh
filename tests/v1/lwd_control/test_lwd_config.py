@@ -55,14 +55,10 @@ def test_mixed_structured_output_feature_is_strict_and_disabled_by_default():
     assert LwdFeatures(mixed_structured_output=True).mixed_structured_output is True
     with pytest.raises(ValueError):
         LwdFeatures(mixed_structured_output=1)
-    assert LwdFeatures().mixed_asset_dir is None
-    assert (
-        LwdFeatures(mixed_asset_dir="/opt/mixed-assets").mixed_asset_dir
-        == "/opt/mixed-assets"
-    )
     with pytest.raises(ValueError):
-        LwdFeatures(mixed_asset_dir="")
+        LwdFeatures(mixed_asset_dir="/opt/mixed-assets")
     assert LwdFeatures().mixed_max_artifact_bytes == 32 * 1024 * 1024
+    assert LwdFeatures().mixed_grammar_wait_timeout_s == 60.0
     assert (
         LwdFeatures(mixed_max_artifact_bytes=64 * 1024 * 1024).mixed_max_artifact_bytes
         == 64 * 1024 * 1024
@@ -70,6 +66,104 @@ def test_mixed_structured_output_feature_is_strict_and_disabled_by_default():
     for invalid in (0, -1, 1.0, 64 * 1024 * 1024 + 1):
         with pytest.raises(ValueError):
             LwdFeatures(mixed_max_artifact_bytes=invalid)
+
+
+def test_mixed_assets_disabled_do_not_require_a_directory(tmp_path):
+    from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
+
+    assert (
+        resolve_lwd_mixed_assets(
+            tmp_path / "model",
+            tmp_path / "native-tokenizer",
+            role="edge",
+            enabled=False,
+        )
+        is None
+    )
+
+
+def test_edge_mixed_assets_live_under_model_and_keep_native_tokenizer(tmp_path):
+    from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
+
+    model = tmp_path / "model"
+    native = tmp_path / "native-tokenizer"
+    root = model / "mixed-tokenizer"
+    relative_paths = (
+        "runtime/mixed_tokenizer.json",
+        "trusted/byte_permutation.json",
+        "tokenizer/deployment.json",
+        "tokenizer/mixed_tokenizer.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/grammar_profile.json",
+    )
+    for relative_path in relative_paths:
+        path = root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
+
+    assets = resolve_lwd_mixed_assets(model, native, role="edge", enabled=True)
+
+    assert assets is not None
+    assert assets.root == root
+    assert assets.source_dir == native
+    assert assets.tokenizer == native
+    assert assets.runtime_artifact == root / "runtime/mixed_tokenizer.json"
+    assert assets.trusted_map == root / "trusted/byte_permutation.json"
+    assert assets.deployment == root / "tokenizer"
+    assert assets.grammar_profile == root / "tokenizer/grammar_profile.json"
+
+
+def test_cloud_mixed_assets_need_only_deployment_and_replace_tokenizer(tmp_path):
+    from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
+
+    model = tmp_path / "model"
+    root = model / "mixed-tokenizer"
+    for relative_path in (
+        "tokenizer/deployment.json",
+        "tokenizer/mixed_tokenizer.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/grammar_profile.json",
+    ):
+        path = root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
+
+    assets = resolve_lwd_mixed_assets(
+        model, tmp_path / "native-tokenizer", role="cloud", enabled=True
+    )
+
+    assert assets is not None
+    assert assets.tokenizer == root / "tokenizer"
+    assert assets.deployment == root / "tokenizer"
+
+
+@pytest.mark.parametrize("role", ["edge", "cloud"])
+def test_mixed_assets_report_every_missing_startup_file(tmp_path, role):
+    from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
+
+    model = tmp_path / "model"
+    with pytest.raises(ValueError) as error:
+        resolve_lwd_mixed_assets(
+            model, tmp_path / "native-tokenizer", role=role, enabled=True
+        )
+
+    message = str(error.value)
+    assert str(model / "mixed-tokenizer") in message
+    expected = [
+        "tokenizer/deployment.json",
+        "tokenizer/mixed_tokenizer.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/grammar_profile.json",
+    ]
+    if role == "edge":
+        expected.extend(
+            ["runtime/mixed_tokenizer.json", "trusted/byte_permutation.json"]
+        )
+    for relative_path in expected:
+        assert relative_path in message
 
 
 def test_lwd_spec_factor_table():

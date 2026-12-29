@@ -20,26 +20,30 @@ states 和有符号重放编码恢复云选中的 token。普通请求仍传 raw
 grammar profile。LWD 使用的目录布局为：
 
 ```text
-<mixed_asset_dir>/
+<model_path>/mixed-tokenizer/
 ├── runtime/mixed_tokenizer.json
 ├── trusted/byte_permutation.json
 └── tokenizer/
-    ├── ...                       # MixedVllmTokenizer deployment
+    ├── deployment.json
+    ├── mixed_tokenizer.json
+    ├── tokenizer.json
+    ├── tokenizer_config.json
     └── grammar_profile.json
 ```
 
 | 内容 | 边 | 云 | 用途 |
 | --- | --- | --- | --- |
 | 原始模型 tokenizer | `model_config.tokenizer` 指向原目录 | 不需要原始文本 tokenizer | 边处理 prompt 和编译请求 |
-| `runtime/mixed_tokenizer.json` | 经 `mixed_asset_dir` 加载 | 包含在云 deployment 内 | 混合 token 运行时元数据 |
+| `runtime/mixed_tokenizer.json` | 从模型目录下的固定位置加载 | 包含在云 deployment 内 | 混合 token 运行时元数据 |
 | `trusted/byte_permutation.json` | 仅边加载 | 不下发到云 | 将可信约束编译为混合词表产物 |
-| `tokenizer/` deployment | 校验 profile，并构造请求级 replay matcher | `model_config.tokenizer` 直接指向该目录 | 两端从同一 handle 构造确定性的 grammar 状态 |
+| `tokenizer/` deployment | 校验 profile，并构造请求级 replay matcher | 启动时自动设为 `model_config.tokenizer` | 两端从同一 handle 构造确定性的 grammar 状态 |
 | 请求级 `mgram_*`/`lgram_*` | 边按需编译 | 经控制面接收、按内容寻址缓存 | 云反序列化并执行 grammar |
 
-两端启动时都校验 deployment manifest、`grammar_profile.json` 的摘要及 profile id。
+两端启动时按角色检查上述固定目录：边需要全部文件，云只需要 `tokenizer/` 下的文件。
+目录或文件缺失时拒绝启动，错误列出固定根目录和全部缺失文件。两端随后校验 deployment
+manifest、`grammar_profile.json` 的摘要及 profile id。
 边的产物写到 `VLLM_CACHE_ROOT/lwd_mixed_structured_output/<profile_id>/edge`；云缓存
-位于同一根目录下的 `<profile_id>/cloud`。云不依赖边侧路径，也不通过 `mixed_asset_dir`
-寻找产物。
+位于同一缓存根目录下的 `<profile_id>/cloud`，请求级动态产物不写入模型目录。
 
 native tokenizer 资产在 artifact 的 `source` 中保存 `model_id`、内容 revision 和逐文件
 SHA-256。边初始化 planner 时据此恢复 `NativeSourceOptions`，逐个尝试合法的 added-token
@@ -68,15 +72,14 @@ optional 语义继续允许零次 trigger。因此 optional 请求中模型没�
 ```yaml
 feature_ctrl:
   mixed_structured_output: true
-  mixed_asset_dir: /opt/lwd/mixed       # 仅边需要；云可省略
-  mixed_grammar_wait_timeout_s: 60.0     # 可选，(0, 300] 秒
-  mixed_max_artifact_bytes: 33554432     # 可省略；默认 32 MiB，最大 64 MiB
 ```
+
+只需显式配置开关。产物固定从 `<model_path>/mixed-tokenizer` 加载，不提供路径配置项。
+其他参数的默认值如下：
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
 | `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
-| `mixed_asset_dir` | `null` | 开启后的边必需；必须是非空白字符串 |
 | `mixed_grammar_wait_timeout_s` | `60.0` | 严格浮点数，范围为 `(0, 300]`；约束边侧编译、上传后 remote grammar 等待及云 grammar 初始化等待，各阶段分别计时 |
 | `mixed_max_artifact_bytes` | `33554432` | 可选严格整数，范围为 1 字节至 64 MiB；两端使用同一上传/接收上限 |
 

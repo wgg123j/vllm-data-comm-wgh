@@ -378,6 +378,7 @@ class _Driver:
         self.released: list[float] = []
         self.fail_connect = False
         self.fail_remote_release = False
+        self.fail_local_release = False
 
     def prepare(self, descriptor: Any, request: Any) -> None:
         self.prepared.append((descriptor, request))
@@ -397,6 +398,8 @@ class _Driver:
         self.released.append(drain_timeout_s)
         if self.fail_remote_release:
             raise LwdRemoteReleaseError(cloud_name)
+        if self.fail_local_release:
+            raise TimeoutError("injected local release failure")
 
 
 def _lifecycle() -> tuple[LwdEdgeMembership, _Driver, LwdOnDemandEdgeLifecycle]:
@@ -446,6 +449,22 @@ def test_lifecycle_completes_local_release_when_remote_down_is_lost() -> None:
 
     assert driver.released == [0.01]
     assert membership.view("cloud-a", 0) is None
+
+
+def test_lifecycle_rebuilds_with_a_new_descriptor_after_local_release_failure() -> None:
+    membership, driver, lifecycle = _lifecycle()
+    descriptor = _membership(0).to_descriptor("cloud-a", 0)
+    key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 0)
+    view = lifecycle.connect(key, descriptor)
+    driver.fail_local_release = True
+
+    with pytest.raises(TimeoutError, match="injected local release failure"):
+        lifecycle.release(view, drain_timeout_s=0.01)
+
+    replacement = lifecycle.connect(key, replace(descriptor, boot_id="new-boot"))
+
+    assert replacement.session != view.session
+    assert membership.view("cloud-a", 0) == replacement
 
 
 def test_on_demand_assembly_creates_only_the_engine_connector_and_fixed_pool() -> None:

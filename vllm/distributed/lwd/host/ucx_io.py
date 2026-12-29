@@ -336,6 +336,13 @@ class LwdBaseUcxChannelIo:
                 "[lwd-ucx] %s submit waited out a reconnect window", self.tag
             )
 
+    @property
+    def stopped(self) -> bool:
+        """Whether shutdown() has begun on this IO: its threads are gone or
+        leaving, so a queued task would silently vanish (a send's future
+        never resolves and nobody errors). Submitters must fail fast."""
+        return self._stopped
+
     def reserve_snapshot(self, tensor: Any, aux_tensor: Any) -> tuple[int, int]:
         """Attach the current epoch and retain usage accounting without a quota."""
         size = self._frame_nbytes(tensor, aux_tensor)
@@ -529,6 +536,12 @@ class LwdBaseUcxChannelIo:
         req: Any,
         future: Any,
     ) -> None:
+        if self._stopped:
+            # shutdown() put the sentinel in _sq and the sender thread is
+            # gone: queueing here is a silent void (the future would never
+            # resolve). This IO belongs to a released connection; the
+            # queue layer re-resolves the rebuilt connection's fresh IO.
+            raise RuntimeError(f"{self.tag}: IO is stopped (connection released)")
         # Fast fail on the edge: a frame larger than the negotiated block
         # can never reach the cloud. Queueing it would leave the request
         # awaiting forever because _do_send only finalizes the future.
@@ -589,6 +602,12 @@ class LwdBaseUcxChannelIo:
         post_h2d: Any = None,
         wire_event: threading.Event | None = None,
     ) -> None:
+        if self._stopped:
+            # Symmetric with submit_send: the released connection's channel
+            # would raise "closed" at the transport anyway -- fail here so
+            # the caller sees a request-level error instead of a stuck
+            # future.
+            raise RuntimeError(f"{self.tag}: IO is stopped (connection released)")
         tag = seqno if seqno is not None else _NO_SEQNO_TAG
         if self._tr_submit_recv:
             self._tr_submit_recv = False
@@ -624,6 +643,13 @@ class LwdBaseUcxChannelIo:
         """Silently drop this seqno's frame on the recv side: a pre-armed
         discard recv (dedup within one peer session)."""
         if seqno is None or self._op != "recv":
+            return
+        if self._stopped:
+            # A released connection's channel is closed: arming a wire
+            # discard is pointless (the frames will never arrive) and the
+            # channel would raise "closed" up through the skip chain into
+            # the caller (the cloud's pre-recv drain paths). The queue-side
+            # skip bookkeeping -- the FIFO advance -- already ran.
             return
         with self._skip_lock:
             self._sync_skip_peer_session()
@@ -719,11 +745,20 @@ class LwdBaseUcxChannelIo:
             self._recv_cond.notify_all()
         if self._send_thread is not None:
             self._send_thread.join(timeout=timeout)
-            if self._send_thread.is_alive():
-                raise TimeoutError(
-                    f"{self.tag}: sender thread still running after {timeout}s shutdown"
-                )
+        # The channel close MUST run even when the sender thread missed the
+        # join budget: close() unregisters the serve channel from the
+        # shared listener FIRST. The old order (raise before close) left
+        # the token registered on a stale half-dead channel -- every later
+        # rebuild of the connection then died on "duplicate UHC3 token"
+        # while the stale channel kept accepting the peer's new links,
+        # wedging the recovery forever. close() itself does its full
+        # cleanup before any raise, so it is safe to call here.
         self._ch.close(timeout=timeout)
+        if self._send_thread is not None and self._send_thread.is_alive():
+            # Diagnostics-only loud exit, AFTER the cleanup above.
+            raise TimeoutError(
+                f"{self.tag}: sender thread still running after {timeout}s shutdown"
+            )
         with self._skip_lock:
             self._skip_armed.clear()
 

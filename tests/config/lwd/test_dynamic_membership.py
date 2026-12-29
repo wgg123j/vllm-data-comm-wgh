@@ -230,8 +230,8 @@ def descriptor(cloud_name: str = "cloud-a") -> Any:
         coord_port=18000,
         capability_digest="capability-a",
         dp=(
-            membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200),
-            membership.LwdDPEndpoint(1, "10.30.0.24", 18100, 18200),
+            membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200, 18000),
+            membership.LwdDPEndpoint(1, "10.30.0.24", 18100, 18200, 18001),
         ),
     )
 
@@ -247,11 +247,27 @@ def test_descriptor_revision_and_named_connections_cover_all_dps() -> None:
         membership.LwdConnectionKey("edge-a", "cloud-a", 0),
         membership.LwdConnectionKey("edge-a", "cloud-a", 1),
     )
-    assert "coord_port" not in first.dp[0].to_dict()
+    assert [endpoint.to_dict()["coord_port"] for endpoint in first.dp] == [18000, 18001]
     with pytest.raises(ValueError, match="contiguous"):
         membership.LwdCloudDescriptor.from_dict(
             first.to_dict() | {"dp": [first.dp[1].to_dict()]}
         )
+
+
+def test_descriptor_accepts_legacy_dp_endpoints_without_coord_port() -> None:
+    raw = descriptor().to_dict()
+    for endpoint in raw["dp"]:
+        endpoint.pop("coord_port")
+
+    legacy = membership.LwdCloudDescriptor.from_dict(raw)
+
+    assert [endpoint.coord_port for endpoint in legacy.dp] == [None, None]
+    assert all("coord_port" not in endpoint.to_dict() for endpoint in legacy.dp)
+
+
+def test_dp_endpoint_rejects_invalid_coord_port() -> None:
+    with pytest.raises(ValueError, match="port must be an integer"):
+        membership.LwdDPEndpoint(0, "10.30.0.23", 18100, 18200, 70000)
 
 
 def scoped_descriptor(dp_idx: int = 1, cloud_name: str = "cloud-a") -> Any:

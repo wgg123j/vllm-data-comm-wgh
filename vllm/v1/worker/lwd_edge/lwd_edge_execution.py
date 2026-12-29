@@ -204,7 +204,14 @@ class LwdEdgeExecutionMixin:
         assert self.worker is not None
         if request.seqno is None:
             raise ValueError("[LWD] UP sends require a sequence number")
-        future = self.worker.comm_service.submit_send(request)
+        try:
+            future = self.worker.comm_service.submit_send(request)
+        except Exception as exc:
+            # The connection can stop between the queue's stopped-IO
+            # re-resolution and submit_send. Contain that submit error the
+            # same way as an asynchronous send-future failure instead of
+            # letting it escape execute_model and kill the EngineCore.
+            self._lwd_raise_transfer_failure(request.connection, [request.seqno], exc)
         pending = self._lwd_up_send_inflight.setdefault(request.connection, deque())
         pending.append((request.seqno, future))
 

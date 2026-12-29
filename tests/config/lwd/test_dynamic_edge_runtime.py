@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from lwd_config_under_test import LwdConfig, LwdConnectionId, LwdDP, LwdTopology
-from test_dynamic_membership import descriptor, local_payload, prepare
+from test_dynamic_membership import descriptor, local_payload, membership, prepare
 
 
 def _load_edge_runtime() -> Any:
@@ -149,6 +149,71 @@ def test_connection_takes_addr_and_coord_port_from_the_descriptor(
     assert connection.cloud.ctrl_port == 18100
     assert connection.cloud.data_port == 18200
     assert connection.cloud.coord_port == 18000
+
+
+def test_connection_uses_each_cloud_dp_coord_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("vllm", "vllm.config"):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(
+        sys.modules, "vllm.config.lwd", sys.modules["lwd_config_under_test"]
+    )
+    desc = descriptor()
+    command = lwd_edge_runtime.LwdEdgeCommand(
+        "connect", desc, prepare(desc), desc.connection_keys("edge-a")[1]
+    )
+    command.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+
+    connection = lwd_edge_runtime._lwd_make_connection(command)
+
+    assert connection.cloud.dp_idx == 1
+    assert connection.cloud.addr == "10.30.0.24"
+    assert connection.cloud.coord_port == 18001
+
+
+def test_connection_falls_back_to_top_level_coord_port_for_legacy_dp_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("vllm", "vllm.config"):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(
+        sys.modules, "vllm.config.lwd", sys.modules["lwd_config_under_test"]
+    )
+    desc = descriptor()
+    legacy_dp = tuple(
+        membership.LwdDPEndpoint(
+            endpoint.dp_idx,
+            endpoint.addr,
+            endpoint.ctrl_port,
+            endpoint.data_port,
+        )
+        for endpoint in desc.dp
+    )
+    legacy = membership.LwdCloudDescriptor(
+        protocol_version=desc.protocol_version,
+        cloud_name=desc.cloud_name,
+        boot_id=desc.boot_id,
+        config_revision=desc.config_revision,
+        coord_addr=desc.coord_addr,
+        coord_port=desc.coord_port,
+        capability_digest=desc.capability_digest,
+        dp=legacy_dp,
+    )
+    keys = legacy.connection_keys("edge-a")
+    first = lwd_edge_runtime.LwdEdgeCommand("connect", legacy, prepare(legacy), keys[0])
+    first.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+    second = lwd_edge_runtime.LwdEdgeCommand(
+        "connect", legacy, prepare(legacy), keys[1]
+    )
+    second.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+
+    assert lwd_edge_runtime._lwd_make_connection(first).cloud.coord_port == 18000
+    assert lwd_edge_runtime._lwd_make_connection(second).cloud.coord_port is None
 
 
 def test_engine_adapter_requires_exactly_one_endpoint_worker() -> None:

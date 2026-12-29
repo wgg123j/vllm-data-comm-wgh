@@ -97,6 +97,7 @@ tests/v1/lwd_control/test_lwd_frontend_routing.py  # pre-existing LWD suite not 
 # already listed above). Wire them into Buildkite before removing an entry.
 tests/v1/lwd_comm/test_lwd_ucx_listener.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_cloud_engine_retire.py  # LWD fast-lane UT; no Buildkite job collects this path
+tests/v1/lwd_control/test_lwd_cloud_owner_epoch.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_control_plane_add_link.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_edge_cloud_adoption.py  # LWD fast-lane UT; no Buildkite job collects this path
 tests/v1/lwd_control/test_lwd_edge_hello_reregister.py  # LWD fast-lane UT; no Buildkite job collects this path

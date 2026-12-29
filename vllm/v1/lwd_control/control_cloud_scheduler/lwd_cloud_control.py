@@ -846,6 +846,7 @@ def _dynamic_cloud(vllm_config: Any, *, dp: Any | None = None) -> tuple[Any, Any
                 item.addr,
                 item.ctrl_port,
                 item.data_port,
+                None if on_demand else item.coord_port,
             )
             for item in cloud_dps
         ),

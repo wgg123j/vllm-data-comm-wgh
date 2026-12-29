@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from vllm import envs
+from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL,
@@ -90,18 +91,19 @@ class LwdTrustedGrammarPlanner:
         lwd_config = vllm_config.lwd_config
         if lwd_config is None:
             raise ValueError("a mixed structured output edge requires LWD config")
-        asset_dir = lwd_config.topology.feature_ctrl.mixed_asset_dir
-        if not asset_dir:
-            raise ValueError(
-                "feature_ctrl.mixed_asset_dir is required on a mixed LWD edge"
-            )
-        source_dir = vllm_config.model_config.tokenizer
-        if not source_dir:
-            raise ValueError("a mixed LWD edge requires the original tokenizer")
-        root = Path(asset_dir)
-        deployment = root / "tokenizer"
-        manifest = verify_deployment(deployment)
-        profile_path = deployment / "grammar_profile.json"
+        features = lwd_config.topology.feature_ctrl
+        model_config = vllm_config.model_config
+        assets = resolve_lwd_mixed_assets(
+            model_config.model,
+            model_config.tokenizer or model_config.model,
+            role=lwd_config.role,
+            enabled=features.mixed_structured_output,
+        )
+        if assets is None:
+            raise ValueError("mixed structured outputs are disabled on this edge")
+        source_dir = assets.source_dir
+        manifest = verify_deployment(assets.deployment)
+        profile_path = assets.grammar_profile
         envelope = json.loads(profile_path.read_text(encoding="utf-8"))
         payload = envelope["payload"]
         if envelope["sha256"] != digest_json(payload):
@@ -116,12 +118,11 @@ class LwdTrustedGrammarPlanner:
             / "edge"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
-        artifact = root / "runtime" / "mixed_tokenizer.json"
-        features = lwd_config.topology.feature_ctrl
+        artifact = assets.runtime_artifact
         factory = TrustedGrammarFactory(
             source_dir=Path(source_dir),
             artifact=artifact,
-            trusted_map=root / "trusted" / "byte_permutation.json",
+            trusted_map=assets.trusted_map,
             profile=profile_path,
             output_dir=output_dir,
             backend=backend,
