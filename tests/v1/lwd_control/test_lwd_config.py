@@ -140,6 +140,27 @@ def test_cloud_mixed_assets_need_only_deployment_and_replace_tokenizer(tmp_path)
     assert assets.deployment == root / "tokenizer"
 
 
+def test_tokenizer_selection_without_mixed_structured_outputs(tmp_path):
+    from vllm.config.lwd.mixed import resolve_lwd_tokenizer
+
+    native = tmp_path / "native"
+    assert resolve_lwd_tokenizer(tmp_path, native, role="edge", enabled=False) == str(
+        native
+    )
+    with pytest.raises(ValueError, match="missing cloud tokenizer"):
+        resolve_lwd_tokenizer(tmp_path, native, role="cloud", enabled=False)
+
+    directory = tmp_path / "mixed-tokenizer" / "tokenizer"
+    directory.mkdir(parents=True)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (directory / name).touch()
+    assert resolve_lwd_tokenizer(tmp_path, native, role="cloud", enabled=False) == str(
+        directory
+    )
+    with pytest.raises(ValueError, match="grammar_profile"):
+        resolve_lwd_tokenizer(tmp_path, native, role="cloud", enabled=True)
+
+
 def test_cloud_mixed_tokenizer_is_resolved_before_model_config():
     source = (VLLM_DIR / "engine" / "arg_utils.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -159,10 +180,8 @@ def test_cloud_mixed_tokenizer_is_resolved_before_model_config():
         if isinstance(node, ast.Call)
     }
 
-    assert "resolve_lwd_mixed_assets" in call_lines
-    assert (
-        call_lines["resolve_lwd_mixed_assets"] < call_lines["self.create_model_config"]
-    )
+    assert "resolve_lwd_tokenizer" in call_lines
+    assert call_lines["resolve_lwd_tokenizer"] < call_lines["self.create_model_config"]
 
 
 @pytest.mark.parametrize("role", ["edge", "cloud"])

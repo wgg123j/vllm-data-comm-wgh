@@ -49,7 +49,7 @@ from .lwd import (
     log_lwd_config,
     resolve_lwd_config,
 )
-from .lwd.mixed import resolve_lwd_mixed_assets
+from .lwd.mixed import resolve_lwd_tokenizer
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
@@ -1528,17 +1528,14 @@ class VllmConfig:
             )
             self.lwd_config = resolve_lwd_launch_identity(self.lwd_config, metadata)
         if self.lwd_config is not None:
-            if self.lwd_config.topology.feature_ctrl.mixed_structured_output:
-                if self.model_config is None:
-                    raise ValueError("[LWD] mixed structured outputs require a model")
-                assets = resolve_lwd_mixed_assets(
-                    self.model_config.model,
-                    self.model_config.tokenizer or self.model_config.model,
-                    role=self.lwd_config.role,
-                    enabled=True,
-                )
-                assert assets is not None
-                self.model_config.tokenizer = str(assets.tokenizer)
+            if self.model_config is None:
+                raise ValueError("[LWD] tokenizer selection requires a model")
+            self.model_config.tokenizer = resolve_lwd_tokenizer(
+                self.model_config.model,
+                self.model_config.tokenizer or self.model_config.model,
+                role=self.lwd_config.role,
+                enabled=self.lwd_config.topology.feature_ctrl.mixed_structured_output,
+            )
             log_lwd_config(lwd_logger, self.lwd_config)
             if self.lwd_config.role == "cloud":
                 # Cloud-side structured output compiles grammars and therefore

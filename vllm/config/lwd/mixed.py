@@ -70,3 +70,26 @@ def resolve_lwd_mixed_assets(
         source_dir=source_dir,
         tokenizer=source_dir if role == "edge" else root / "tokenizer",
     )
+
+
+def resolve_lwd_tokenizer(
+    model_path: str | Path,
+    tokenizer_path: str | Path,
+    *,
+    role: str,
+    enabled: bool,
+) -> str:
+    """Select the tokenizer independently of structured output support."""
+    assets = resolve_lwd_mixed_assets(
+        model_path, tokenizer_path, role=role, enabled=enabled
+    )
+    if assets is not None:
+        return str(assets.tokenizer)
+    if role != "cloud":
+        return str(tokenizer_path)
+
+    directory = Path(model_path) / "mixed-tokenizer" / "tokenizer"
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        if not (directory / name).is_file():
+            raise ValueError(f"[LWD] missing cloud tokenizer file: {directory / name}")
+    return str(directory)

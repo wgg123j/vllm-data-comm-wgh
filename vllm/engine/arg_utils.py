@@ -92,7 +92,7 @@ from vllm.config.load import SafetensorsLoadStrategy
 from vllm.config.logging import LogLevel
 from vllm.config.lora import MaxLoRARanks
 from vllm.config.lwd import resolve_lwd_config
-from vllm.config.lwd.mixed import resolve_lwd_mixed_assets
+from vllm.config.lwd.mixed import resolve_lwd_tokenizer
 from vllm.config.mamba import MambaBackendEnum, MambaSSUAlgorithm
 from vllm.config.model import (
     ConvertOption,
@@ -2296,18 +2296,13 @@ class EngineArgs:
                 )
             )
 
-        if (
-            lwd_config is not None
-            and lwd_config.topology.feature_ctrl.mixed_structured_output
-        ):
-            assets = resolve_lwd_mixed_assets(
+        if lwd_config is not None:
+            self.tokenizer = resolve_lwd_tokenizer(
                 self.model,
                 self.tokenizer or self.model,
                 role=lwd_config.role,
-                enabled=True,
+                enabled=lwd_config.topology.feature_ctrl.mixed_structured_output,
             )
-            assert assets is not None
-            self.tokenizer = str(assets.tokenizer)
 
         model_config = self.create_model_config()
         self.model = model_config.model

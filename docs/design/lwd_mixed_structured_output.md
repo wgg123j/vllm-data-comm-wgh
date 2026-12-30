@@ -74,7 +74,8 @@ feature_ctrl:
   mixed_structured_output: true
 ```
 
-只需显式配置开关。产物固定从 `<model_path>/mixed-tokenizer` 加载，不提供路径配置项。
+边侧使用原始 tokenizer。云侧无论开关状态都从 `<model_path>/mixed-tokenizer/tokenizer/` 加载混淆词表，覆盖显式指定的 tokenizer 路径。关闭时只检查 `tokenizer.json` 和 `tokenizer_config.json`，开启时校验完整部署文件。
+产物固定从 `<model_path>/mixed-tokenizer` 加载，不提供路径配置项。
 其他参数的默认值如下：
 
 | 字段 | 默认值 | 约束 |
