@@ -160,6 +160,7 @@ def test_prefix_messages_round_trip() -> None:
         prefix_alignment_tokens=32,
         prefix_alignment_required=True,
         prefix_use_eagle=True,
+        tokenizer_initialized=False,
     )
     for message in (
         params,
@@ -357,10 +358,28 @@ def test_cloud_params_mixed_fields_default_to_native_protocol() -> None:
         num_speculative_tokens=0,
     )
 
+    assert params.supports_native_structured_outputs
     assert params.structured_output_protocol == ""
     assert params.structured_output_locked_backend == ""
     assert params.mixed_profile_id == ""
     assert params.grammar_profile_sha256 == ""
+
+
+def test_cloud_native_capability_requires_tokenizer_and_native_protocol():
+    legacy = msgspec.json.decode(
+        b'{"max_num_batched_tokens":128,"max_num_seqs":4,"num_speculative_tokens":0}',
+        type=LwdCloudParamsNotify,
+    )
+    assert legacy.supports_native_structured_outputs
+    assert not LwdCloudParamsNotify(
+        128, 4, 0, tokenizer_initialized=False
+    ).supports_native_structured_outputs
+    assert not LwdCloudParamsNotify(
+        128,
+        4,
+        0,
+        structured_output_protocol=messages.LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL,
+    ).supports_native_structured_outputs
 
 
 def test_structured_outputs_mirror_matches_real_class() -> None:

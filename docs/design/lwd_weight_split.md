@@ -77,9 +77,9 @@ python scripts/lwd/split_lwd_checkpoint.py --src /models/full --dst /models/clou
 
 DeepSeek V4.1 Engram 需要数字 ID 压缩表。切分主机需安装配套 vLLM 和 Transformers 并能加载本地分词器。切分时生成数字表，云侧使用该表计算哈希，无需读取词条文本。
 
-默认关闭 `feature_ctrl.mixed_structured_output`。LWD 边侧在调度前拒绝 JSON Schema、正则等结构化输出请求，普通文本生成不受影响。该校验也适用于完整模型。`--metadata all` 会复制原始词表，不能用于无词表交付，且不会开启约束解码。
+默认关闭 `feature_ctrl.mixed_structured_output`。云通过 `LwdCloudParamsNotify` 通告 Tokenizer 初始化状态。边侧仅向已初始化原始 Tokenizer 且使用原生协议的云发送原生约束请求，无法匹配时拒绝该请求。完整模型可继续使用原生约束解码。普通生成不受该限制。`--metadata all` 会复制原始词表，不能用于无词表交付。
 
-如需约束解码，两侧开启 [混合词表模式](lwd_mixed_structured_output.md)。边侧配置 `mixed_asset_dir`，云侧使用 `--tokenizer` 指向独立的混合部署目录，不能指定 `--skip-tokenizer-init`。不要向云侧分发可信字节映射。
+无原始词表的云如需约束解码，切分后将配套的混合词表资产部署到各自模型目录下的 `mixed-tokenizer/`，并在两侧开启 [混合词表模式](lwd_mixed_structured_output.md)。边侧保留完整资产，云侧只部署 `mixed-tokenizer/tokenizer/`，不要向云侧分发可信字节映射。启动时自动按角色解析目录，无需指定 `--tokenizer`，不得使用 `--skip-tokenizer-init`。切分脚本不会生成混合词表。
 
 ## 6. 与部署拓扑的关系
 

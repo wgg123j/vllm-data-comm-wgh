@@ -387,6 +387,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         # Scheduling limits are checked by the edge.
         self._lwd_cloud_params = LwdCloudParamsNotify(
+            tokenizer_initialized=not self.vllm_config.model_config.skip_tokenizer_init,
             max_num_batched_tokens=sched_config.max_num_batched_tokens,
             max_num_seqs=sched_config.max_num_seqs,
             num_speculative_tokens=lwd_spec_factor(self.vllm_config) - 1,

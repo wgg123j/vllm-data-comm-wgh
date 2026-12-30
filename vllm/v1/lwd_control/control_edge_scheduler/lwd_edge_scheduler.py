@@ -135,6 +135,10 @@ def _lwd_route_order(
     return routes[start:] + routes[:start]
 
 
+class LwdNoCompatibleCloudError(RuntimeError):
+    """No eligible connection supports the requested grammar protocol."""
+
+
 class LwdEdgeScheduler(LwdBaseScheduler):
     """Per-cloud-DP routing/gating + chunked prefill scheduling +
     control-plane egress (RangeNotify/seqno)."""
@@ -431,7 +435,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 if candidate_filter(connection_id)
             }
             if not candidates:
-                raise RuntimeError(
+                raise LwdNoCompatibleCloudError(
                     f"[LWD] no compatible cloud connection for edge_id={edge_id} "
                     f"(request {request_id})"
                 )

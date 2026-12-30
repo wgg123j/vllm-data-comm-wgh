@@ -58,6 +58,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
     LwdEdgeScheduler,
+    LwdNoCompatibleCloudError,
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_activation import (
     LwdGatewayActivationManager,
@@ -199,6 +200,12 @@ class _LwdHeartbeatSweepTick:
 
 
 _LWD_HEARTBEAT_SWEEP_TICK = _LwdHeartbeatSweepTick()
+
+
+_NATIVE_GRAMMAR_UNAVAILABLE = (
+    "[LWD] structured_outputs require a cloud with a native tokenizer "
+    "or feature_ctrl.mixed_structured_output=true on edge and cloud"
+)
 
 
 class LwdUnsupportedRequestError(VLLMValidationError):
@@ -1395,11 +1402,19 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     f"param(s) {', '.join(unsupported)}"
                 )
         if params is not None and params.structured_outputs is not None:
-            if not self.lwd_config.topology.feature_ctrl.mixed_structured_output:
-                raise LwdUnsupportedRequestError(
-                    "[LWD] structured_outputs require "
-                    "feature_ctrl.mixed_structured_output=true on edge and cloud"
-                )
+            topology = self.lwd_config.topology
+            if not topology.feature_ctrl.mixed_structured_output:
+                # Dynamic clouds may register only after a gateway activation.
+                if (
+                    not topology.dynamic_membership
+                    and not topology.on_demand_membership
+                ):
+                    clouds = tuple(self._lwd_cloud_params.values())
+                    if clouds and not any(
+                        cloud.supports_native_structured_outputs for cloud in clouds
+                    ):
+                        raise LwdUnsupportedRequestError(_NATIVE_GRAMMAR_UNAVAILABLE)
+                return super().preprocess_add_request(request)
             if self.mm_receiver_cache is not None and request.mm_features:
                 request.mm_features = self.mm_receiver_cache.get_and_update_features(
                     request.mm_features
@@ -1489,7 +1504,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             [request_id],
             client_index,
             FinishReason.ERROR,
-            RequestError(code=code, message=reason, retryable=True),
+            RequestError(
+                code=code, message=reason, retryable=code != "validation_error"
+            ),
         )
 
     def _lwd_reject_after_enqueue(
@@ -1573,9 +1590,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             and structured.uses_remote_grammar
         )
 
+        use_native = structured is not None and mixed is None
         mixed_rejections: list[str] = []
 
         def compatible(connection: LwdConnectionId) -> bool:
+            if use_native:
+                cloud = self._lwd_cloud_params.get(connection)
+                return cloud is not None and cloud.supports_native_structured_outputs
             assert mixed is not None
             try:
                 mixed.validate_cloud(connection)
@@ -1592,8 +1613,17 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 and isinstance(self._lwd_probe_manager, LwdGatewayActivationManager)
             ):
                 mixed.validate_cloud(preferred)
+            if (
+                use_native
+                and preferred is not None
+                and self.lwd_config.topology.on_demand_membership
+                and not compatible(preferred)
+            ):
+                raise LwdNoCompatibleCloudError(_NATIVE_GRAMMAR_UNAVAILABLE)
             dp_idx = self.scheduler.lwd_admit_request(
-                request, preferred, candidate_filter=compatible if use_mixed else None
+                request,
+                preferred,
+                candidate_filter=compatible if use_mixed or use_native else None,
             )
             mixed_rejections.clear()
             # The one line that answers "which cloud did this request go to":
@@ -1636,6 +1666,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         except Exception as exc:
             self._lwd_probe_manager.abort(request.request_id)
             self.scheduler.lwd_edge_cancel_admission(request.request_id)
+            if use_native and isinstance(exc, LwdNoCompatibleCloudError):
+                self._lwd_reject_after_enqueue(
+                    request, _NATIVE_GRAMMAR_UNAVAILABLE, code="validation_error"
+                )
+                return False
             if use_mixed and isinstance(exc, (LwdMixedGrammarError, RuntimeError)):
                 assert mixed is not None
                 mixed.cancel(request.request_id)

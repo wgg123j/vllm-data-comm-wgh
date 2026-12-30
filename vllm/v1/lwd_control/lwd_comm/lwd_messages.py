@@ -269,6 +269,12 @@ class LwdCloudParamsNotify(  # type: ignore[call-arg]
     structured_output_lock_update: bool = False
     mixed_profile_id: str = ""
     grammar_profile_sha256: str = ""
+    # Older clouds always initialized a tokenizer, including mixed deployments.
+    tokenizer_initialized: bool = True
+
+    @property
+    def supports_native_structured_outputs(self) -> bool:
+        return self.tokenizer_initialized and not self.structured_output_protocol
 
 
 class LwdGrammarChunkNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]

@@ -13,6 +13,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
     LwdEdgeEngineCore,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineCore
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdCloudParamsNotify
 
 
 @pytest.mark.parametrize(
@@ -45,9 +46,14 @@ def test_rejected_edge_request_does_not_block_next_request(
     engine = object.__new__(LwdEdgeEngineCore)
     engine.lwd_config = SimpleNamespace(
         topology=SimpleNamespace(
-            feature_ctrl=SimpleNamespace(mixed_structured_output=False)
+            feature_ctrl=SimpleNamespace(mixed_structured_output=False),
+            on_demand_membership=False,
+            dynamic_membership=False,
         )
     )
+    engine._lwd_cloud_params = {
+        0: LwdCloudParamsNotify(8192, 128, 0, tokenizer_initialized=False)
+    }
     preprocess = Mock()
     monkeypatch.setattr(LwdBaseEngineCore, "preprocess_add_request", preprocess)
     rejected = Mock(spec=EngineCoreRequest, sampling_params=sampling)
@@ -58,6 +64,12 @@ def test_rejected_edge_request_does_not_block_next_request(
     valid = Mock(spec=EngineCoreRequest, sampling_params=SamplingParams())
     assert engine.preprocess_add_request(valid) is preprocess.return_value
     preprocess.assert_called_once_with(valid)
+
+    if sampling.structured_outputs is not None:
+        # A native-capable cloud joining the same edge restores the native path.
+        engine._lwd_cloud_params[1] = LwdCloudParamsNotify(8192, 128, 0)
+        assert engine.preprocess_add_request(rejected) is preprocess.return_value
+        preprocess.assert_called_with(rejected)
 
 
 def test_mixed_edge_preprocess_waits_for_cloud_without_local_compilation():
