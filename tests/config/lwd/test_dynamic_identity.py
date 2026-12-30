@@ -407,6 +407,64 @@ def test_automatic_instance_names_and_ports_use_native_physical_ranks() -> None:
     assert edge.instance.dp[0].worker_count == 2
 
 
+def test_cross_node_cloud_automatic_name_uses_dp_master_endpoint() -> None:
+    identity = _load_identity()
+    config = _on_demand_config("cloud")
+    shared = {
+        "dp_master_ip": "10.30.0.20",
+        "dp_master_rpc_port": 29550,
+    }
+    first = identity.resolve_lwd_launch_identity(
+        config,
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(identity.LwdLocalDPLaunch(0, "10.30.0.20", (0,)),),
+            **shared,
+        ),
+    )
+    second = identity.resolve_lwd_launch_identity(
+        config,
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(identity.LwdLocalDPLaunch(1, "10.30.0.21", (4,)),),
+            dp0_address="10.30.0.20",
+            dp0_first_rank=0,
+            **shared,
+        ),
+    )
+
+    assert first.instance.name == "cloud-10.30.0.20-p29550"
+    assert second.instance.name == first.instance.name
+
+
+def test_same_host_all_local_instances_use_dp0_physical_rank() -> None:
+    identity = _load_identity()
+    config = _on_demand_config("cloud")
+    first = identity.resolve_lwd_launch_identity(
+        config,
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(
+                identity.LwdLocalDPLaunch(0, "10.30.0.23", (0, 1)),
+                identity.LwdLocalDPLaunch(1, "10.30.0.23", (2, 3)),
+            ),
+        ),
+    )
+    second = identity.resolve_lwd_launch_identity(
+        config,
+        identity.LwdLaunchMetadata(
+            cloud_dp_size=2,
+            local_dps=(
+                identity.LwdLocalDPLaunch(0, "10.30.0.23", (4, 5)),
+                identity.LwdLocalDPLaunch(1, "10.30.0.23", (6, 7)),
+            ),
+        ),
+    )
+
+    assert first.instance.name == "cloud-10.30.0.23-r0"
+    assert second.instance.name == "cloud-10.30.0.23-r4"
+
+
 def test_engine_core_handshake_keeps_sharded_dp_and_global_size(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -445,6 +503,7 @@ def test_engine_core_handshake_keeps_sharded_dp_and_global_size(
         data_parallel_index=1,
         data_parallel_rank_local=1,
         data_parallel_master_ip="10.30.0.20",
+        data_parallel_rpc_port=29550,
         world_size=4,
         local_world_size=4,
         assigned_physical_gpu_ids=[4, 5, 6, 7],
@@ -455,6 +514,8 @@ def test_engine_core_handshake_keeps_sharded_dp_and_global_size(
     assert [(dp.dp_idx, dp.physical_device_ids) for dp in metadata.local_dps] == [
         (1, (4, 5, 6, 7))
     ]
+    assert metadata.dp_master_ip == "10.30.0.20"
+    assert metadata.dp_master_rpc_port == 29550
 
     resolved = identity.resolve_lwd_launch_identity(config, metadata)
     parallel.data_parallel_size = 1
@@ -583,6 +644,8 @@ def test_scoped_resolution_preserves_the_cloud_shared_config_revision() -> None:
         identity.LwdLaunchMetadata(
             cloud_dp_size=2,
             local_dps=(identity.LwdLocalDPLaunch(0, "10.30.0.23", (0,)),),
+            dp_master_ip="10.30.0.20",
+            dp_master_rpc_port=29550,
         ),
     )
     second = identity.resolve_lwd_launch_identity(
@@ -592,6 +655,8 @@ def test_scoped_resolution_preserves_the_cloud_shared_config_revision() -> None:
             local_dps=(identity.LwdLocalDPLaunch(1, "10.30.0.24", (8,)),),
             dp0_address="10.30.0.23",
             dp0_first_rank=0,
+            dp_master_ip="10.30.0.20",
+            dp_master_rpc_port=29550,
         ),
     )
 
@@ -683,7 +748,7 @@ def test_cli_coord_override_has_precedence_over_derived_ports() -> None:
     ]
 
 
-def test_sparse_local_dps_keep_global_indices_and_require_a_shared_name_seed() -> None:
+def test_sparse_local_dps_use_dp_master_name_seed_and_require_it() -> None:
     identity = _load_identity()
     metadata = identity.LwdLaunchMetadata(
         cloud_dp_size=4,
@@ -692,6 +757,8 @@ def test_sparse_local_dps_keep_global_indices_and_require_a_shared_name_seed() -
             identity.LwdLocalDPLaunch(3, "10.30.0.25", (3,)),
         ),
         dp0_address="10.30.0.23",
+        dp_master_ip="10.30.0.20",
+        dp_master_rpc_port=29550,
     )
 
     resolved = identity.resolve_lwd_launch_identity(
@@ -699,8 +766,18 @@ def test_sparse_local_dps_keep_global_indices_and_require_a_shared_name_seed() -
     )
     assert [dp.dp_idx for dp in resolved.instance.dp] == [2, 3]
     assert [dp.ctrl_port for dp in resolved.instance.dp] == [30002, 30003]
-    with pytest.raises(ValueError, match="DP0.*physical rank|explicit name"):
-        identity.resolve_lwd_launch_identity(_on_demand_config("cloud"), metadata)
+
+    generated = identity.resolve_lwd_launch_identity(
+        _on_demand_config("cloud"), metadata
+    )
+    assert generated.instance.name == "cloud-10.30.0.20-p29550"
+    with pytest.raises(
+        ValueError, match="non-local cloud requires data_parallel_master_ip"
+    ):
+        identity.resolve_lwd_launch_identity(
+            _on_demand_config("cloud"),
+            replace(metadata, dp_master_ip=None, dp_master_rpc_port=None),
+        )
 
 
 def test_coord_port_parser_and_original_launch_coverage_are_strict() -> None:

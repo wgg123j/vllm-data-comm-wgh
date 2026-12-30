@@ -53,6 +53,8 @@ class LwdLaunchMetadata:
     local_dps: tuple[LwdLocalDPLaunch, ...]
     dp0_address: str | None = None
     dp0_first_rank: int | None = None
+    dp_master_ip: str | None = None
+    dp_master_rpc_port: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.cloud_dp_size) is not int or self.cloud_dp_size < 1:
@@ -70,6 +72,15 @@ class LwdLaunchMetadata:
             type(self.dp0_first_rank) is not int or self.dp0_first_rank < 0
         ):
             raise ValueError("[LWD] DP0 first physical rank must be non-negative")
+        if self.dp_master_ip is not None:
+            object.__setattr__(
+                self, "dp_master_ip", _unicast_address(self.dp_master_ip)
+            )
+        if self.dp_master_rpc_port is not None and (
+            type(self.dp_master_rpc_port) is not int
+            or not 1 <= self.dp_master_rpc_port <= 65535
+        ):
+            raise ValueError("[LWD] data_parallel_rpc_port must be a valid port")
 
 
 def parse_lwd_coord_ports(value: str | list[str] | None) -> dict[int, int] | None:
@@ -116,9 +127,9 @@ def validate_lwd_coord_port_coverage(
         )
 
 
-def _instance_name(role: str, addr: str, first_rank: int) -> str:
+def _instance_name(role: str, addr: str, suffix: str) -> str:
     canonical = _unicast_address(addr).replace(":", "_")
-    return f"{role}-{canonical}-r{first_rank}"
+    return f"{role}-{canonical}-{suffix}"
 
 
 def _validate_cloud_listeners(dps: tuple[LwdDP, ...]) -> None:
@@ -205,13 +216,12 @@ def resolve_lwd_launch_identity(
 
     name = topology.name
     if name is None:
-        name_first_rank: int | None
-        name_dp0_address: str | None
         if config.role == "edge":
-            dp0 = resolved_dps[0]
             name_first_rank = local_by_idx[0].physical_device_ids[0]
-            name_dp0_address = dp0.addr
-        else:
+            name = _instance_name(
+                config.role, resolved_dps[0].addr, f"r{name_first_rank}"
+            )
+        elif len(metadata.local_dps) == metadata.cloud_dp_size:
             local_dp0 = local_by_idx.get(0)
             raw_dp0 = raw_by_idx.get(0)
             name_dp0_address = (
@@ -229,11 +239,22 @@ def resolve_lwd_launch_identity(
             if name_first_rank is None:
                 raise ValueError(
                     "[LWD] automatic name requires DP0's first physical rank; "
-                    "set an explicit name when DP0 is launched remotely"
+                    "set an explicit name"
                 )
-        if name_dp0_address is None:
-            raise ValueError("[LWD] automatic name requires a DP0 address")
-        name = _instance_name(config.role, name_dp0_address, name_first_rank)
+            if name_dp0_address is None:
+                raise ValueError("[LWD] automatic name requires a DP0 address")
+            name = _instance_name(config.role, name_dp0_address, f"r{name_first_rank}")
+        else:
+            if metadata.dp_master_ip is None or metadata.dp_master_rpc_port is None:
+                raise ValueError(
+                    "[LWD] automatic name for a non-local cloud requires "
+                    "data_parallel_master_ip and data_parallel_rpc_port"
+                )
+            name = _instance_name(
+                config.role,
+                metadata.dp_master_ip,
+                f"p{metadata.dp_master_rpc_port}",
+            )
 
     coordination = None
     if topology.coordination is not None:
@@ -290,4 +311,6 @@ def lwd_launch_metadata_from_parallel(
         dp0_first_rank=(
             local_dp0.physical_device_ids[0] if local_dp0 is not None else None
         ),
+        dp_master_ip=getattr(parallel_config, "data_parallel_master_ip", None),
+        dp_master_rpc_port=getattr(parallel_config, "data_parallel_rpc_port", None),
     )

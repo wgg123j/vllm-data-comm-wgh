@@ -613,7 +613,7 @@ sequenceDiagram
 | `deployment.data_plane_host.up_buffer_size` | 可选，单位 MiB | 边到云 UP 单块缓冲区大小；省略时按模型和 `max_num_batched_tokens` 推导并向上32 MiB对齐。显式值用于覆盖推导，同一条链两边必须一致，并直接决定连接内存 |
 | `deployment.data_plane_host.down_buffer_size` | 可选，默认32 MiB | 云到边 DOWN 单块缓冲区大小；同一条链两边必须一致，并计入每连接内存 |
 | `feature_ctrl.scramble.enable` | 可选，默认 `false` | 数据面加扰开关，与成员发现和身份认证无关；示例关闭，启用时继续使用既有加扰参数和安全约束 |
-| `name` | **必需，新增的本节点身份字段** | 边云共用同一个 YAML 键；按 `role` 映射为运行时 `edge_name/cloud_name`。同云所有机器相同，同机不同云服务必须不同 |
+| `name` | 可选；省略时按 all-local/跨机（含同机拆分进程）自动派生 | 边云共用同一个 YAML 键；按 `role` 映射为运行时 `edge_name/cloud_name`。all-local 使用 DP0 物理 rank，跨机使用共享 `data_parallel_master_ip + data_parallel_rpc_port`；显式值仍可覆盖。同云所有机器必须共享同一名称，同机不同云服务必须不同 |
 | `gateway.enabled` | 本文边云均为 `true` | 保留外部 API 网关的真实请求、prefix和usage流程；不表示由网关承担成员管理 |
 | `gateway.url` | 边侧必需；云侧省略 | 边访问全局 API 网关的真实 prefill URL，不是云 DP0 地址；成员发现和 PREPARE 不经过该 URL |
 | `gateway.connect_timeout` | 可选，默认10秒 | 边连接外部 API 网关的 HTTP 超时，不是云发现或 UCX 建链超时 |
@@ -742,7 +742,7 @@ vllm serve /models/model \
   }'
 ```
 
-动态 `LwdConfig` 已允许省略 `instance_id`，并从 YAML 读取本节点 `name`；静态 CLI、静态 `instance_id` 和其余静态 YAML 行为保持现状，但 `deployment.mode` 按8.1从静态和动态配置中统一删除。动态本地实例继续复用 `LwdInstance/LwdDP`，其中 `LwdInstance.name` 为必需项，数值 `id` 不再作为动态路由身份。
+动态 `LwdConfig` 已允许省略 `instance_id`；`name` 也可省略，按 all-local/跨机规则自动派生为运行时必需的身份名称。静态 CLI、静态 `instance_id` 和其余静态 YAML 行为保持现状，但 `deployment.mode` 按8.1从静态和动态配置中统一删除。动态本地实例继续复用 `LwdInstance/LwdDP`，其中 resolved `LwdInstance.name` 为运行时必需项，数值 `id` 不再作为动态路由身份。
 
 | 内容 | 存放位置 | 新增边云时是否变化 |
 | --- | --- | --- |
