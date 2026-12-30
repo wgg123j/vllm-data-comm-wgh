@@ -28,6 +28,8 @@ from vllm.v1.lwd_control.lwd_mixed.lwd_grammar_upload import (
 )
 from vllm.v1.request import Request
 
+pytestmark = pytest.mark.skip_global_cleanup
+
 
 def _artifact(payload: bytes) -> tuple[str, bytes]:
     from mixed_tokenizer.codec import canonical_json
@@ -273,6 +275,7 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
     connection = LwdConnectionId(0, 0, 0)
     clouds = {connection: _cloud_params()}
     sent = []
+    request_announced = Mock()
 
     def send(*args: object) -> bool:
         sent.append(args)
@@ -282,6 +285,7 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
         planner=_planner(tmp_path),
         cloud_params=clouds,
         send=send,
+        on_request_sent=request_announced,
         chunk_size=1024,
     )
     request = _remote_request("request-0", nonce=7)
@@ -289,6 +293,7 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
     notify = LwdRequestNotify(request.request_id, 3, prefix_nonce=7)
 
     controller.submit(request, connection, planned.payload, notify)
+    request_announced.assert_not_called()
     controller.pump()
 
     assert isinstance(sent[0][1], LwdGrammarChunkNotify)
@@ -296,6 +301,7 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
     assert sent[0][1].prefix_nonce == 7
     assert sent[-1][1] is notify
     assert sent[-1][1].structured_outputs == planned.handle
+    request_announced.assert_called_once_with(request.request_id, 7)
     assert not controller.pending
     assert not request.structured_output_request.is_grammar_ready
     controller.handle_status(

@@ -21,6 +21,9 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_prefix_control import (
     LwdEdgePrefixControl,
 )
+from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
+    LwdProbeSubmission,
+)
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
     LwdEdgeScheduler,
 )
@@ -32,6 +35,8 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdRefillNotify,
 )
 from vllm.v1.lwd_control.lwd_model.lwd_model_family import LwdModelFamily
+
+pytestmark = pytest.mark.skip_global_cleanup
 
 
 class _Request(SimpleNamespace):
@@ -57,11 +62,28 @@ def _control_engine() -> SimpleNamespace:
         vllm_config=SimpleNamespace(
             cache_config=SimpleNamespace(prefix_caching_hash_algo="builtin")
         ),
-        _lwd_admit_and_notify=Mock(),
+        _lwd_probe_manager=Mock(
+            submit=Mock(return_value=LwdProbeSubmission.UNAVAILABLE)
+        ),
+        _lwd_add_request_after_probe=Mock(),
         _lwd_enqueue_request=Mock(),
         _lwd_abort_internally=Mock(),
         abort_requests=Mock(),
     )
+
+
+def test_prefix_timeout_starts_when_request_is_announced() -> None:
+    engine = _control_engine()
+    control = LwdEdgePrefixControl(engine, timeout_s=60.0)
+    request = _request()
+    control.add_request(request)
+    _, timer = control.pending["r"]
+
+    assert not timer.is_alive()
+    control.request_announced("r", request.lwd_prefix_nonce)
+    assert timer.is_alive()
+
+    timer.cancel()
 
 
 def test_ready_nonce_stale_timeout_and_error_rollback() -> None:
@@ -72,7 +94,7 @@ def test_ready_nonce_stale_timeout_and_error_rollback() -> None:
 
     assert request.lwd_prefix_nonce == 1
     assert request.block_hashes == [b"h0", b"h1"]
-    engine._lwd_admit_and_notify.assert_called_once_with(request)
+    engine._lwd_add_request_after_probe.assert_called_once_with(request)
     assert not engine._lwd_enqueue_request.called
 
     assert control.handle_client_request(
@@ -118,7 +140,7 @@ def test_matching_ready_enqueues_hit_and_abort_cancels_waiter() -> None:
 
 def test_announce_failure_removes_waiter() -> None:
     engine = _control_engine()
-    engine._lwd_admit_and_notify.side_effect = RuntimeError("full")
+    engine._lwd_add_request_after_probe.side_effect = RuntimeError("full")
     control = LwdEdgePrefixControl(engine, timeout_s=60.0)
 
     with pytest.raises(RuntimeError, match="full"):

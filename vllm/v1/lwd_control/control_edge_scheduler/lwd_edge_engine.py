@@ -278,6 +278,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 cloud_params=self._lwd_cloud_params,
                 replay=LwdMixedReplay(self.vllm_config),
                 send=self._lwd_try_send,
+                on_request_sent=self._lwd_request_announced,
             )
         gateway = self.lwd_config.topology.gateway
         lwd_logger.info(
@@ -2338,6 +2339,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             skipped,
         )
 
+    def _lwd_request_announced(self, request_id: str, prefix_nonce: int) -> None:
+        control = getattr(self, "_lwd_prefix_control", None)
+        if control is not None:
+            control.request_announced(request_id, prefix_nonce)
+
     def _lwd_notify_request(
         self,
         dp_idx: LwdConnectionId,
@@ -2410,7 +2416,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 )
             self._lwd_mixed.submit(request, dp_idx, mixed_payload, notify, extra)
             return True
-        return self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
+        announced = self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
+        if announced:
+            self._lwd_request_announced(request.request_id, notify.prefix_nonce)
+        return announced
 
     def _lwd_finish_request(self, request: Request) -> None:
         self._lwd_request_progress.pop(request.request_id, None)
