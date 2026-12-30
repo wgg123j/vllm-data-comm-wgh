@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 LwdMixedSend = Callable[[LwdConnectionId, LwdEdgeToCloudMessage, LwdExtra | None], bool]
+LwdMixedRequestSent = Callable[[str, int], None]
 
 
 class LwdEdgeMixedGrammar:
@@ -44,12 +45,14 @@ class LwdEdgeMixedGrammar:
         cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify],
         replay: LwdMixedReplay | None = None,
         send: LwdMixedSend,
+        on_request_sent: LwdMixedRequestSent | None = None,
         chunk_size: int = 256 * 1024,
     ) -> None:
         self.planner = planner
         self.replay = replay
         self.cloud_params = cloud_params
         self._send = send
+        self._on_request_sent = on_request_sent
         self._pending_notifies: dict[
             str, tuple[LwdConnectionId, LwdRequestNotify, LwdExtra | None]
         ] = {}
@@ -214,4 +217,6 @@ class LwdEdgeMixedGrammar:
         if not self._send(owner, notify, extra):
             return False
         del self._pending_notifies[request_id]
+        if self._on_request_sent is not None:
+            self._on_request_sent(request_id, notify.prefix_nonce)
         return True

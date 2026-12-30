@@ -131,7 +131,14 @@ class LwdEdgePrefixControl:
             self._pending.pop(request.request_id, None)
             timer.cancel()
             raise
-        timer.start()
+
+    def request_announced(self, request_id: str, nonce: int) -> None:
+        pending = self._pending.get(request_id)
+        if pending is None or pending[0].lwd_prefix_nonce != nonce:
+            return
+        _request, timer = pending
+        if timer.ident is None:
+            timer.start()
 
     def handle_client_request(
         self, request_type: EngineCoreRequestType, reply: Any
