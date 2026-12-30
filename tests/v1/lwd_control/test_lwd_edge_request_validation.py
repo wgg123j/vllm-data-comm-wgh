@@ -21,12 +21,25 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineC
         (SamplingParams(logprobs=0), "logprobs"),
         (SamplingParams(logit_bias={1: 1.0}), "logit_bias"),
         (SamplingParams(allowed_token_ids=[1]), "allowed_token_ids"),
+        *[
+            (SamplingParams(structured_outputs=constraint), "mixed_structured_output")
+            for constraint in (
+                StructuredOutputsParams(json_object=True),
+                StructuredOutputsParams(json={"type": "integer"}),
+                StructuredOutputsParams(regex="a+"),
+            )
+        ],
     ],
 )
 def test_rejected_edge_request_does_not_block_next_request(
     sampling, message, monkeypatch
 ):
     engine = object.__new__(LwdEdgeEngineCore)
+    engine.lwd_config = SimpleNamespace(
+        topology=SimpleNamespace(
+            feature_ctrl=SimpleNamespace(mixed_structured_output=False)
+        )
+    )
     preprocess = Mock()
     monkeypatch.setattr(LwdBaseEngineCore, "preprocess_add_request", preprocess)
     rejected = Mock(spec=EngineCoreRequest, sampling_params=sampling)

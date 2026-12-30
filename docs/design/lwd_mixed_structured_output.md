@@ -12,7 +12,7 @@ states 和有符号重放编码恢复云选中的 token。普通请求仍传 raw
 传合法 token 集合内的序号。生产链路不传 token id，UP/DOWN 数据面消息类型不变。
 
 实现覆盖 `lwd_cluster`、`edge_share`、静态/动态成员、有/无网关以及 runner V1/V2。
-默认关闭；关闭时沿用原生模型、tokenizer、词表和 structured outputs 流程。
+默认关闭。关闭时保留 tokenizer 初始化，LWD 边侧拒绝约束解码请求，普通请求照常处理。
 
 ## 2. 离线产物与部署位置
 
@@ -79,7 +79,7 @@ feature_ctrl:
 
 | 字段 | 默认值 | 约束 |
 | --- | --- | --- |
-| `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
+| `mixed_structured_output` | `false` | 严格布尔值，边云两端都开启才能使用约束解码 |
 | `mixed_grammar_wait_timeout_s` | `60.0` | 严格浮点数，范围为 `(0, 300]`；约束边侧编译、上传后 remote grammar 等待及云 grammar 初始化等待，各阶段分别计时 |
 | `mixed_max_artifact_bytes` | `33554432` | 可选严格整数，范围为 1 字节至 64 MiB；两端使用同一上传/接收上限 |
 
@@ -96,8 +96,8 @@ mixed planner。
 必须开启 mixed 以生成云可执行的 handle。显式后端是否匹配由请求入口校验，不扩展握手
 字段。profile 是否一致由该连接的 CloudParams 校验，因为只有 mixed 请求需要该约束。
 
-两端都关闭功能时，新增字段不进入业务路径，普通 structured outputs 仍通过原有 JSON envelope
-传输，并由云的原生 tokenizer 和后端处理。
+关闭功能时，即使云侧有原始词表，边侧也会在请求预处理阶段对含 `structured_outputs`
+的请求返回校验错误。该请求不会发往云侧，后续普通请求仍可继续处理。
 
 ## 4. DP 后端选择与锁
 
